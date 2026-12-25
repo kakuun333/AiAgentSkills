@@ -1,0 +1,287 @@
+{
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "title": "Godot C++ Build Configuration",
+    "description": "Declarative project configuration for the portable Godot C++ build tool.",
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+        "version",
+        "project",
+        "gdExtension",
+        "paths",
+        "platforms"
+    ],
+    "properties": {
+        "version": {
+            "const": 2,
+            "type": "integer"
+        },
+        "project": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+                "name",
+                "root"
+            ],
+            "properties": {
+                "name": {
+                    "$ref": "#/$defs/component",
+                    "description": "Application file name, without extension."
+                },
+                "root": {
+                    "$ref": "#/$defs/path",
+                    "description": "Godot project directory relative to the workspace."
+                }
+            }
+        },
+        "gdExtension": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+                "sourceDirectory",
+                "target",
+                "backend",
+                "deploymentDirectory",
+                "librarySource"
+            ],
+            "properties": {
+                "sourceDirectory": {
+                    "$ref": "#/$defs/path"
+                },
+                "target": {
+                    "$ref": "#/$defs/component"
+                },
+                "buildTarget": {
+                    "$ref": "#/$defs/component",
+                    "description": "Optional CMake build target distinct from the library target."
+                },
+                "backend": {
+                    "enum": [
+                        "cmake",
+                        "scons"
+                    ]
+                },
+                "deploymentDirectory": {
+                    "$ref": "#/$defs/path"
+                },
+                "libraryName": {
+                    "$ref": "#/$defs/path",
+                    "description": "Optional library filename template; default is target.platform.configuration.architecture.libraryExtension."
+                },
+                "librarySource": {
+                    "$ref": "#/$defs/path",
+                    "description": "Actual linked library path template; copied into artifacts and deployment directories."
+                },
+                "requiredFiles": {
+                    "$ref": "#/$defs/arguments",
+                    "description": "Additional required files relative to sourceDirectory."
+                },
+                "cmakeArguments": {
+                    "$ref": "#/$defs/arguments"
+                },
+                "sconsArguments": {
+                    "$ref": "#/$defs/arguments"
+                }
+            }
+        },
+        "godotCpp": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+                "sourceDirectory"
+            ],
+            "description": "Omit when the extension backend manages godot-cpp itself.",
+            "properties": {
+                "sourceDirectory": {
+                    "$ref": "#/$defs/path"
+                },
+                "libraryDirectory": {
+                    "$ref": "#/$defs/path",
+                    "description": "Relative to godotCpp.sourceDirectory; default bin."
+                },
+                "bindingsFile": {
+                    "$ref": "#/$defs/path",
+                    "description": "Generated binding sentinel relative to godotCpp.sourceDirectory."
+                },
+                "sconsArguments": {
+                    "$ref": "#/$defs/arguments"
+                },
+                "useStaticCpp": {
+                    "type": "boolean"
+                },
+                "debugDevBuild": {
+                    "type": "boolean"
+                },
+                "releaseDevBuild": {
+                    "type": "boolean"
+                }
+            }
+        },
+        "paths": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+                "cmake",
+                "artifacts",
+                "export"
+            ],
+            "properties": {
+                "cmake": {
+                    "$ref": "#/$defs/path"
+                },
+                "artifacts": {
+                    "$ref": "#/$defs/path"
+                },
+                "export": {
+                    "$ref": "#/$defs/path"
+                },
+                "exportRoot": {
+                    "$ref": "#/$defs/path",
+                    "description": "Parent export directory containing .gdignore; defaults to Export."
+                }
+            }
+        },
+        "platforms": {
+            "type": "object",
+            "additionalProperties": false,
+            "minProperties": 1,
+            "properties": {
+                "windows": {
+                    "$ref": "#/$defs/platform"
+                },
+                "macos": {
+                    "$ref": "#/$defs/platform"
+                },
+                "linux": {
+                    "$ref": "#/$defs/platform"
+                }
+            }
+        },
+        "tools": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Optional executable path or argv prefix. Default tools are looked up in PATH.",
+            "properties": {
+                "cmake": {
+                    "$ref": "#/$defs/tool"
+                },
+                "scons": {
+                    "$ref": "#/$defs/tool"
+                },
+                "godot": {
+                    "$ref": "#/$defs/tool"
+                }
+            }
+        },
+        "operations": {
+            "type": "object",
+            "description": "Optional project-specific overrides or additional custom operations; native operations need no override.",
+            "additionalProperties": {
+                "$ref": "#/$defs/operation"
+            }
+        },
+        "$schema": {
+            "$ref": "#/$defs/path",
+            "description": "Optional editor schema path or URL."
+        }
+    },
+    "$defs": {
+        "path": {
+            "type": "string",
+            "minLength": 1
+        },
+        "component": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9_.-]+$"
+        },
+        "arguments": {
+            "type": "array",
+            "items": {
+                "type": "string"
+            }
+        },
+        "command": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+                "type": "string"
+            }
+        },
+        "tool": {
+            "oneOf": [
+                {
+                    "$ref": "#/$defs/path"
+                },
+                {
+                    "$ref": "#/$defs/command"
+                }
+            ]
+        },
+        "operation": {
+            "oneOf": [
+                {
+                    "$ref": "#/$defs/command"
+                },
+                {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                        "commands"
+                    ],
+                    "properties": {
+                        "workingDirectory": {
+                            "$ref": "#/$defs/path"
+                        },
+                        "commands": {
+                            "type": "array",
+                            "minItems": 1,
+                            "items": {
+                                "$ref": "#/$defs/command"
+                            }
+                        }
+                    }
+                }
+            ]
+        },
+        "platform": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+                "enabled",
+                "architecture"
+            ],
+            "properties": {
+                "enabled": {
+                    "type": "boolean"
+                },
+                "architecture": {
+                    "$ref": "#/$defs/component"
+                },
+                "exportPreset": {
+                    "$ref": "#/$defs/path"
+                },
+                "exportFile": {
+                    "$ref": "#/$defs/path",
+                    "description": "Optional filename template; platform-specific default when omitted."
+                },
+                "cmakeGenerator": {
+                    "$ref": "#/$defs/path"
+                },
+                "cmakeToolchainFile": {
+                    "$ref": "#/$defs/path"
+                },
+                "cmakeArguments": {
+                    "$ref": "#/$defs/arguments"
+                },
+                "sconsArguments": {
+                    "$ref": "#/$defs/arguments"
+                },
+                "macosDeploymentTarget": {
+                    "type": "string",
+                    "pattern": "^[0-9]+\\.[0-9]+(\\.[0-9]+)?$"
+                }
+            }
+        }
+    }
+}

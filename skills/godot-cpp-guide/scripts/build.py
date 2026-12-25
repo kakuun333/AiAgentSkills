@@ -1,0 +1,953 @@
+#!/usr/bin/env python3
+"""Interactive and non-interactive, project-agnostic Godot C++ build runner."""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import hashlib
+import tempfile
+import json
+import os
+import platform
+import re
+import shutil
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Dict, List, Sequence, Tuple
+
+CONFIG_NAME = "godot-cpp.build.json"
+PLACEHOLDER = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
+PLATFORM_NAMES = {"windows": "Windows", "macos": "macOS", "linux": "Linux"}
+PLATFORM_IDS = {**{key: key for key in PLATFORM_NAMES}, "darwin": "macos"}
+
+
+class BuildError(Exception):
+    """Invalid or unavailable build configuration."""
+
+    def __init__(self, message: str, code: int = 2):
+        super().__init__(message)
+        self.code = code
+
+
+@dataclass(frozen=True)
+class Step:
+    cwd: Path
+    argv: Tuple[str, ...]
+
+
+def positive_int(value: str) -> int:
+    try:
+        number = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("expected a positive integer") from exc
+    if number < 1:
+        raise argparse.ArgumentTypeError("expected a positive integer")
+    return number
+
+
+def platform_id(value: str) -> str:
+    try:
+        return PLATFORM_IDS[value.lower()]
+    except KeyError as exc:
+        raise argparse.ArgumentTypeError("expected windows, macos, or linux") from exc
+
+
+def expand(value: str, variables: Dict[str, str]) -> str:
+    def substitute(match: re.Match) -> str:
+        name = match.group(1)
+        if name not in variables:
+            raise BuildError(f"Unknown placeholder {{{name}}}")
+        return variables[name]
+
+    return PLACEHOLDER.sub(substitute, value)
+
+
+def inside_project(root: Path, value: str, label: str) -> Path:
+    path = (root / value).resolve()
+    try:
+        path.relative_to(root)
+    except ValueError as exc:
+        raise BuildError(f"{label} must be inside the project: {path}") from exc
+    return path
+
+
+def directory(root: Path, value: str, label: str) -> Path:
+    path = inside_project(root, value, label)
+    if not path.is_dir():
+        raise BuildError(f"{label} does not exist: {path}")
+    return path
+
+
+def command(raw: object, variables: Dict[str, str], label: str) -> Tuple[str, ...]:
+    if not isinstance(raw, list) or not raw or not all(isinstance(x, str) for x in raw):
+        raise BuildError(f"{label} must be a non-empty array of argument strings")
+    argv = tuple(expand(arg, variables) for arg in raw)
+    if not argv[0].strip() or any("\x00" in arg for arg in argv):
+        raise BuildError(f"{label} has an empty executable or NUL character")
+    return argv
+
+
+def require_keys(value: dict, allowed: set, label: str) -> None:
+    unknown = set(value) - allowed
+    if unknown:
+        raise BuildError(f"Unknown {label} field(s): {', '.join(sorted(unknown))}")
+
+
+def load_config(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeError, ValueError) as exc:
+        raise BuildError(f"Cannot read build configuration {path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise BuildError("Build configuration must be a JSON object")
+    require_keys(data, {"version", "workingDirectory", "operations"}, "configuration")
+    if type(data.get("version")) is not int or data["version"] != 1:
+        raise BuildError("Build configuration requires version: 1")
+    if not isinstance(data.get("operations"), dict) or not data["operations"]:
+        raise BuildError("Build configuration requires a non-empty operations object")
+    if not isinstance(data.get("workingDirectory", "."), str):
+        raise BuildError("workingDirectory must be a string")
+    return data
+
+
+def config_steps(root: Path, path: Path, operation: str, variables: Dict[str, str]) -> List[Step]:
+    return operation_steps(root, load_config(path), operation, variables)
+
+def operation_steps(root, data, operation, variables):
+    operations = data["operations"]
+    if operation not in operations:
+        available = ", ".join(sorted(operations))
+        raise BuildError(f"Operation '{operation}' is not configured. Available: {available}")
+    entry = operations[operation]
+    work = data.get("workingDirectory", ".")
+    if isinstance(entry, list):
+        commands = [entry]
+    elif isinstance(entry, dict):
+        require_keys(entry, {"workingDirectory", "commands"}, f"operation '{operation}'")
+        work = entry.get("workingDirectory", work)
+        commands = entry.get("commands")
+        if not isinstance(commands, list) or not commands:
+            raise BuildError(f"Operation '{operation}' requires a non-empty commands array")
+    else:
+        raise BuildError(f"Operation '{operation}' must be an argument array or object")
+    if not isinstance(work, str):
+        raise BuildError(f"Operation '{operation}' workingDirectory must be a string")
+    cwd = directory(root, expand(work, variables), "workingDirectory")
+    return [Step(cwd, command(raw, variables, f"{operation} command {i}"))
+            for i, raw in enumerate(commands, 1)]
+
+
+def fallback_steps(args: argparse.Namespace, root: Path, variables: Dict[str, str]) -> List[Step]:
+    if args.operation != "build":
+        raise BuildError("Without a project configuration only the explicit 'build' operation is supported")
+    cwd = directory(root, args.source_dir or ".", "source directory")
+    if args.configure_preset or args.build_preset:
+        if args.scons or args.scons_arg:
+            raise BuildError("CMake Presets and SCons options cannot be combined")
+        if not args.configure_preset or not args.build_preset:
+            raise BuildError("Specify both --configure-preset and --build-preset")
+        if not any((cwd / name).is_file() for name in ("CMakePresets.json", "CMakeUserPresets.json")):
+            raise BuildError(f"No CMake Presets file in {cwd}")
+        return [
+            Step(cwd, ("cmake", "--preset", args.configure_preset)),
+            Step(cwd, ("cmake", "--build", "--preset", args.build_preset,
+                       "--config", args.configuration, "--parallel", str(args.jobs))),
+        ]
+    if args.scons:
+        if not (cwd / "SConstruct").is_file():
+            raise BuildError(f"No SConstruct in {cwd}")
+        return [Step(cwd, ("scons", *[expand(arg, variables) for arg in args.scons_arg]))]
+    if args.scons_arg:
+        raise BuildError("--scons-arg requires --scons")
+    raise BuildError(
+        f"No {CONFIG_NAME} found. Configure project commands, explicitly select both CMake presets, "
+        "or use --scons with the project's known build arguments."
+    )
+
+
+def resolve_executable(argv: Tuple[str, ...], cwd: Path) -> Tuple[str, ...]:
+    executable = argv[0]
+    candidate = Path(executable)
+    if candidate.is_absolute() or "/" in executable or "\\" in executable:
+        found = shutil.which(str((cwd / candidate).resolve()))
+    else:
+        found = shutil.which(executable)
+    if found is None:
+        raise BuildError(f"Executable not found or not executable: {executable}", 127)
+    return (str(Path(found).resolve()), *argv[1:])
+
+
+def run_steps(steps: Sequence[Step], dry_run: bool) -> int:
+    for index, step in enumerate(steps, 1):
+        print(f"[{index}/{len(steps)}] cwd={step.cwd}", flush=True)
+        print(json.dumps(list(step.argv), ensure_ascii=False), flush=True)
+        if dry_run:
+            continue
+        argv = resolve_executable(step.argv, step.cwd)
+        try:
+            result = subprocess.run(argv, cwd=step.cwd, stdin=subprocess.DEVNULL, shell=False,
+                                    check=False)
+        except OSError as exc:
+            raise BuildError(f"Cannot execute {step.argv[0]}: {exc}", 127) from exc
+        if result.returncode != 0:
+            print(f"Build command failed (exit code {result.returncode}).", file=sys.stderr, flush=True)
+            return result.returncode if result.returncode > 0 else 128 - result.returncode
+    print("Dry run: no commands executed." if dry_run else "Build operation completed successfully.", flush=True)
+    return 0
+
+
+SCHEMA = Path(__file__).resolve().parents[1] / "assets/godot-cpp.build.schema.json"
+STANDARD_OPERATIONS = ("export", "build", "rebuild-bindings", "clean-export")
+OPERATION_LABELS = (
+    "Build C++ GDExtension and export Godot project",
+    "Build C++ GDExtension only",
+    "Rebuild godot-cpp only",
+    "Clean and rebuild everything, then export",
+)
+LIBRARY_EXTENSIONS = {"windows": ".dll", "macos": ".dylib", "linux": ".so"}
+
+
+class Cancelled(Exception):
+    pass
+
+
+def read_json(path):
+    try:
+        return json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeError, ValueError) as exc:
+        raise BuildError(f"Cannot read build configuration {path}: {exc}") from exc
+
+
+def validate_schema(value, spec, document, location="$"):
+    """Validate the keywords used by the bundled Draft 2020-12 schema, dependency-free."""
+    if "$ref" in spec:
+        ref = spec["$ref"]
+        if not ref.startswith("#/"):
+            raise BuildError(f"Unsupported schema reference {ref}")
+        resolved = document
+        for segment in ref[2:].split("/"):
+            resolved = resolved[segment.replace("~1", "/").replace("~0", "~")]
+        validate_schema(value, resolved, document, location)
+    if "oneOf" in spec:
+        matches = 0
+        for choice in spec["oneOf"]:
+            try:
+                validate_schema(value, choice, document, location)
+                matches += 1
+            except BuildError:
+                pass
+        if matches != 1:
+            raise BuildError(f"{location}: expected exactly one allowed shape")
+    kind = spec.get("type")
+    types = {"object": dict, "array": list, "string": str, "integer": int, "boolean": bool}
+    if kind and type(value) is not types[kind]:
+        raise BuildError(f"{location}: expected {kind}")
+    if "const" in spec and value != spec["const"]:
+        raise BuildError(f"{location}: expected {spec['const']!r}")
+    if "enum" in spec and value not in spec["enum"]:
+        raise BuildError(f"{location}: expected one of {spec['enum']}")
+    if isinstance(value, str):
+        if len(value) < spec.get("minLength", 0):
+            raise BuildError(f"{location}: empty string not allowed")
+        if "\x00" in value or ("pattern" in spec and not re.search(spec["pattern"], value)):
+            raise BuildError(f"{location}: invalid value {value!r}")
+    if isinstance(value, list):
+        if len(value) < spec.get("minItems", 0):
+            raise BuildError(f"{location}: array is empty")
+        if "items" in spec:
+            for i, item in enumerate(value):
+                validate_schema(item, spec["items"], document, f"{location}[{i}]")
+    if isinstance(value, dict):
+        if len(value) < spec.get("minProperties", 0):
+            raise BuildError(f"{location}: object is empty")
+        for required in spec.get("required", []):
+            if required not in value:
+                raise BuildError(f"{location}: missing required field {required}")
+        properties = spec.get("properties", {})
+        additional = spec.get("additionalProperties", True)
+        for key, item in value.items():
+            if key in properties:
+                validate_schema(item, properties[key], document, f"{location}.{key}")
+            elif additional is False:
+                raise BuildError(f"{location}: unknown field {key}")
+            elif isinstance(additional, dict):
+                validate_schema(item, additional, document, f"{location}.{key}")
+
+
+def load_native(path):
+    data, schema = read_json(path), read_json(SCHEMA)
+    validate_schema(data, schema, schema)
+    return data
+
+
+def input_line(prompt):
+    try:
+        return input(prompt + ": ").strip()
+    except EOFError as exc:
+        raise Cancelled() from exc
+
+
+def menu(title, options, default=1):
+    print(f"\n{title}")
+    for i, label in enumerate(options, 1):
+        print(f"  {i}) {label}{' [default]' if i == default else ''}")
+    print("  0) Cancel")
+    while True:
+        value = input_line(f"Select [{default}]") or str(default)
+        if value == "0":
+            raise Cancelled()
+        if value.isdecimal() and 1 <= int(value) <= len(options):
+            return int(value) - 1
+        print(f"Invalid choice. Enter a number from 0 to {len(options)}.")
+
+
+def ask_path(prompt, current=None, required=False):
+    while True:
+        value = input_line(f"{prompt} [{current or 'Enter for none'}] (0 to cancel)").strip('"')
+        if value == "0":
+            raise Cancelled()
+        if not value:
+            if current:
+                return current
+            if not required:
+                return None
+        elif Path(value).expanduser().is_file():
+            return str(Path(value).expanduser().resolve())
+        print("File not found. Enter a valid path.")
+
+
+def choose_interactive(args, data, host):
+    ordered = [p for p in PLATFORM_NAMES if p in data["platforms"]]
+    enabled = [p for p in ordered if data["platforms"][p]["enabled"]]
+    if not enabled:
+        raise BuildError("No target platforms enabled")
+    default = ordered.index(host if host in enabled else enabled[0]) + 1
+    labels = []
+    for p in ordered:
+        item = data["platforms"][p]
+        label = item["architecture"]
+        if label == "universal":
+            label = "Universal"
+        labels.append(f"{PLATFORM_NAMES[p]} ({label if item['enabled'] else 'not implemented'})")
+    while True:
+        args.platform = ordered[menu("Select target platform:", labels, default)]
+        if data["platforms"][args.platform]["enabled"]:
+            break
+        print(f"{PLATFORM_NAMES[args.platform]} builds are not implemented. Select another platform.")
+    operations = list(zip(STANDARD_OPERATIONS, OPERATION_LABELS))
+    if "godotCpp" not in data:
+        operations = [entry for entry in operations if entry[0] != "rebuild-bindings"]
+    args.operation = operations[menu("Select operation:", [entry[1] for entry in operations])][0]
+    bindings_only = args.operation == "rebuild-bindings"
+    rebuilding = bindings_only or args.operation == "clean-export"
+    if not bindings_only:
+        args.configuration = ("Release", "Debug")[menu("Select build type:", ["Release", "Debug"])]
+    if bindings_only:
+        args.godot_cpp_rebuild_mode = ("clean", "incremental")[menu("Select godot-cpp rebuild mode:",
+            ["Clean and rebuild Debug + Release", "Incremental rebuild (keep existing build cache)"])]
+    customize = menu("Build settings:", ["Automatic (recommended)", "Customize"]) == 1
+    if customize:
+        while True:
+            answer = input_line(f"Parallel build jobs [{args.jobs}]")
+            if not answer:
+                break
+            if answer.isdecimal() and 1 <= int(answer) <= 1024:
+                args.jobs = int(answer)
+                break
+            print("Enter a number from 1 to 1024.")
+        if not bindings_only and data["gdExtension"]["backend"] == "cmake":
+            args.cmake_generator = input_line("CMake generator (Enter for automatic)") or None
+        if rebuilding:
+            args.debug_symbols_for_release = menu("Include debug symbols in the godot-cpp Release library?",
+                                                  ["No", "Yes"]) == 1
+            if args.platform == "macos":
+                if bindings_only:
+                    args.macos_architecture = ("universal", "x86_64", "arm64")[menu(
+                        "Select macOS godot-cpp architecture:", ["Universal (x86_64 + arm64)", "x86_64", "arm64"])]
+                default_target = data["platforms"]["macos"].get("macosDeploymentTarget", "10.15")
+                while True:
+                    value = input_line(f"macOS deployment target [{default_target}]") or default_target
+                    if re.fullmatch(r"\d+\.\d+(\.\d+)?", value):
+                        args.macos_deployment_target = value
+                        break
+                    print("Enter a version such as 10.15 or 11.0.")
+    if not bindings_only and data["gdExtension"]["backend"] == "cmake" and (customize or args.platform != host):
+        configured = data["platforms"][args.platform].get("cmakeToolchainFile")
+        if not configured or customize:
+            args.cmake_toolchain_file = ask_path("CMake toolchain file", configured, required=args.platform != host)
+    args.customize = customize
+
+
+def validate_options(args, config, host):
+    if not 1 <= args.jobs <= 1024:
+        raise BuildError("Parallel jobs must be between 1 and 1024")
+    if args.platform not in config["platforms"]:
+        raise BuildError(f"Platform not configured: {PLATFORM_NAMES[args.platform]}")
+    if not config["platforms"][args.platform]["enabled"]:
+        raise BuildError(f"{PLATFORM_NAMES[args.platform]} builds are not implemented (disabled in configuration).")
+    bindings_only = args.operation == "rebuild-bindings"
+    rebuilding = bindings_only or args.operation == "clean-export"
+    if bindings_only and args.explicit_configuration:
+        raise BuildError("rebuild-bindings builds Debug and Release; omit --configuration")
+    if not bindings_only and args.godot_cpp_rebuild_mode is not None:
+        raise BuildError("--godot-cpp-rebuild-mode requires rebuild-bindings")
+    if not rebuilding and args.debug_symbols_for_release:
+        raise BuildError("--debug-symbols-for-release requires rebuild-bindings or clean-export")
+    if bindings_only and (args.cmake_generator or args.cmake_toolchain_file):
+        raise BuildError("rebuild-bindings uses SCons; omit CMake-specific parameters")
+    if args.macos_architecture and (not bindings_only or args.platform != "macos"):
+        raise BuildError("--macos-architecture requires macOS rebuild-bindings")
+    if args.macos_deployment_target and args.platform != "macos":
+        raise BuildError("--macos-deployment-target requires macOS")
+    if args.macos_deployment_target and not re.fullmatch(r"\d+\.\d+(\.\d+)?", args.macos_deployment_target):
+        raise BuildError("Invalid macOS deployment target")
+    if config["gdExtension"]["backend"] == "scons" and (args.cmake_generator or args.cmake_toolchain_file):
+        raise BuildError("The SCons backend does not accept CMake options")
+    if bindings_only and "godotCpp" not in config:
+        raise BuildError("No standalone godotCpp build is configured.")
+
+
+def search_tool(name, env, cwd):
+    candidate = str((cwd / name).resolve()) if Path(name).is_absolute() or "/" in name or "\\" in name else name
+    return shutil.which(candidate, path=env.get("PATH"))
+
+
+def normalized_path(value):
+    return os.path.normcase(str(Path(value).expanduser().resolve())) if value else ""
+
+
+def file_hash(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as file:
+        for data in iter(lambda: file.read(1024 * 1024), b""):
+            digest.update(data)
+    return digest.digest()
+
+
+def windows_output_available(path):
+    if os.name != "nt" or not path.is_file() or path.suffix.lower() != ".exe":
+        return True
+    from ctypes import wintypes
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = kernel.CreateFileW
+    create.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                       wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    create.restype = wintypes.HANDLE
+    close = kernel.CloseHandle
+    close.argtypes = [wintypes.HANDLE]
+    close.restype = wintypes.BOOL
+    handle = create(str(path), 0x40000000, 0, None, 3, 0x80, None)
+    if handle == ctypes.c_void_p(-1).value:
+        return False
+    close(handle)
+    return True
+
+
+
+class NativeBuild:
+    def __init__(self, root, data, args, host):
+        self.root, self.data, self.args, self.host = root, data, args, host
+        self.extension = data["gdExtension"]
+        self.project = directory(root, data["project"]["root"], "project root")
+        self.source = directory(root, self.extension["sourceDirectory"], "GDExtension source")
+        self.deployment = inside_project(root, self.extension["deploymentDirectory"], "deployment directory")
+        self.export_root = inside_project(root, data["paths"].get("exportRoot", "Export"), "export root")
+        if self.export_root == root or self.export_root == self.project or self.export_root in self.project.parents:
+            raise BuildError("exportRoot must not contain the Godot project")
+        self.env = os.environ.copy()
+        self.dry = args.dry_run
+
+    def variables(self, target, configuration, generator="", architecture=None):
+        architecture = architecture or self.data["platforms"][target]["architecture"]
+        return {
+            "project_root": str(self.root), "projectRoot": str(self.project),
+            "extensionRoot": str(self.source), "target": self.extension["target"],
+            "projectName": self.data["project"]["name"], "deploymentDirectory": str(self.deployment),
+            "exportRoot": str(self.export_root),
+            "platform": PLATFORM_NAMES[target], "platform_lower": target,
+            "platformName": PLATFORM_NAMES[target], "platformId": target,
+            "architecture": architecture, "configuration": configuration,
+            "configuration_lower": configuration.lower(), "jobs": str(self.args.jobs),
+            "generator": re.sub(r"[^A-Za-z0-9_.-]", "-", generator),
+            "libraryExtension": LIBRARY_EXTENSIONS[target],
+        }
+
+    def path(self, value, variables, label):
+        return inside_project(self.root, expand(value, variables), label)
+
+    def tool(self, key, env, variables, override=None, optional=False):
+        raw = override or self.data.get("tools", {}).get(key, key)
+        argv = command([raw] if isinstance(raw, str) else raw, variables, key)
+        if self.dry:
+            return argv
+        executable = search_tool(argv[0], env, self.root)
+        if executable:
+            return (executable, *argv[1:])
+        if optional:
+            return None
+        raise BuildError(f"Executable not found: {argv[0]}", 127)
+
+    def run(self, argv, cwd, env):
+        print(f"cwd={cwd}\n{json.dumps(list(argv), ensure_ascii=False)}", flush=True)
+        if not self.dry:
+            result = subprocess.run(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, check=False)
+            if result.returncode:
+                raise BuildError(f"Command failed (exit code {result.returncode}): {argv[0]}",
+                                 result.returncode if result.returncode > 0 else 128 - result.returncode)
+
+    def probe(self, argv, env):
+        result = subprocess.run(argv, cwd=self.root, env=env, stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, errors="replace", check=False)
+        if result.returncode:
+            raise BuildError(f"Tool discovery failed: {argv[0]}: {result.stderr.strip()}")
+        return result.stdout
+
+    def msvc_environment(self, env, architecture):
+        if self.dry or self.host != "windows" or env.get("CC") or env.get("CXX") or search_tool("cl", env, self.root):
+            return env
+        vswhere = Path(env.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Microsoft Visual Studio/Installer/vswhere.exe"
+        if not vswhere.is_file():
+            return env
+        installations = self.probe((str(vswhere), "-latest", "-products", "*", "-requires",
+                                    "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+                                    "-property", "installationPath"), env).splitlines()
+        if not installations:
+            return env
+        dev = Path(installations[0].strip()) / "Common7/Tools/VsDevCmd.bat"
+        if not dev.is_file():
+            return env
+        arch = {"x86_64": "x64", "x86_32": "x86", "arm64": "arm64"}.get(architecture, architecture)
+        print(f"Initializing Visual Studio {arch} build environment...", flush=True)
+        with tempfile.TemporaryDirectory(prefix="godot-cpp-vs-") as temporary:
+            batch = Path(temporary) / "environment.bat"
+            batch.write_bytes(f'@echo off\r\ncall "{dev}" -arch={arch} -host_arch=x64 >nul\r\nif errorlevel 1 exit /b 1\r\nset\r\n'.encode("mbcs"))
+            result = subprocess.run((env.get("ComSpec", "cmd.exe"), "/d", "/u", "/c", str(batch)),
+                                    cwd=self.root, env=env, stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+        if result.returncode:
+            raise BuildError("Visual Studio environment initialization failed")
+        new_env = dict(env)
+        for line in result.stdout.decode("utf-16-le", errors="replace").splitlines():
+            if "=" in line and not line.startswith("="):
+                key, value = line.split("=", 1)
+                new_env[key] = value
+        if not search_tool("cl", new_env, self.root):
+            raise BuildError("Visual Studio initialized but cl.exe was not found")
+        return new_env
+
+    def choose_generator(self, requested, env, cmake, cross):
+        requested = requested or env.get("CMAKE_GENERATOR")
+        if requested:
+            if requested.lower() in ("visual studio", "vs") or re.fullmatch(r"Visual Studio \d+", requested):
+                if self.dry:
+                    return requested
+                generators = json.loads(self.probe((*cmake, "-E", "capabilities"), env))["generators"]
+                choices = [g["name"] for g in generators if g["name"].startswith("Visual Studio")]
+                if re.fullmatch(r"Visual Studio \d+", requested):
+                    choices = [name for name in choices if name.startswith(requested + " ")]
+                if not choices:
+                    raise BuildError(f"No matching Visual Studio CMake generator: {requested}")
+                return max(choices, key=lambda s: int(s.split()[2]))
+            return requested
+        if env.get("CMAKE_GENERATOR"):
+            return env["CMAKE_GENERATOR"]
+        if cross or (search_tool("ninja", env, self.root) and
+                     (self.host != "windows" or search_tool("cl", env, self.root) or env.get("CC") or self.dry)):
+            return "Ninja"
+        if self.dry:
+            return "Automatic"
+        help_text = self.probe((*cmake, "--help"), env)
+        match = re.search(r"^\s*\*\s+(.+?)\s*=", help_text, re.MULTILINE)
+        if match:
+            return match.group(1).strip()
+        raise BuildError("Could not determine CMake default generator; specify --cmake-generator")
+
+    def binding_info(self):
+        info = self.data["godotCpp"]
+        source = directory(self.root, info["sourceDirectory"], "godot-cpp source")
+        if not (source / "SConstruct").is_file():
+            raise BuildError(f"Missing godot-cpp SConstruct in {source}")
+        libs = inside_project(source, info.get("libraryDirectory", "bin"), "godot-cpp library directory")
+        sentinel = inside_project(source, info.get("bindingsFile", "gen/include/godot_cpp/classes/object.hpp"), "bindings file")
+        return info, source, libs, sentinel
+
+    @staticmethod
+    def binding_libraries(libs, target, configuration, architecture):
+        return [libs / f"{prefix}.{target.lower()}.template_{configuration.lower()}{suffix}.{architecture}{ext}"
+                for prefix in ("libgodot-cpp", "godot-cpp") for suffix in ("", ".dev") for ext in (".lib", ".a")]
+
+    def ensure_bindings(self, target, architecture, cross=False, force=False, clean=False, deployment_target=None):
+        if "godotCpp" not in self.data:
+            return
+        info, source, libs, sentinel = self.binding_info()
+        pending = []
+        for cfg in ("Debug", "Release"):
+            candidates = self.binding_libraries(libs, target, cfg, architecture)
+            if not force and sentinel.is_file() and any(p.is_file() for p in candidates):
+                print(f"Using existing godot-cpp ({target.lower()}/{architecture}/{cfg}).")
+                continue
+            if cross and not force and not self.dry:
+                raise BuildError(f"Missing godot-cpp library or bindings for {target}/{architecture}/{cfg}. "
+                                 "Rebuild bindings with a matching SCons cross-compiler first.")
+            pending.append((cfg, candidates))
+        if not pending:
+            return
+        env = self.msvc_environment(self.env, architecture) if target == self.host == "windows" and not cross else self.env
+        commands = []
+        for cfg, candidates in pending:
+            variables = self.variables(target, cfg, architecture=architecture)
+            scons = self.tool("scons", env, variables)
+            yes = lambda value: "yes" if value else "no"
+            switches = [f"platform={target.lower()}", f"arch={architecture}", f"target=template_{cfg.lower()}",
+                        f"dev_build={yes(info.get('debugDevBuild', True) if cfg == 'Debug' else info.get('releaseDevBuild', False))}",
+                        f"debug_symbols={yes(cfg == 'Debug' or self.args.debug_symbols_for_release)}",
+                        f"use_static_cpp={yes(info.get('useStaticCpp', True))}", f"-j{self.args.jobs}"]
+            if target == "macos":
+                switches.append(f"macos_deployment_target={deployment_target or '10.15'}")
+            switches += [expand(a, variables) for a in info.get("sconsArguments", [])]
+            commands.append((cfg, candidates, (*scons, *switches)))
+        if clean:
+            for cfg, candidates, argv in commands:
+                print(f"Cleaning godot-cpp ({target}/{architecture}/{cfg})...")
+                self.run((*argv, "--clean"), source, env)
+                if not self.dry:
+                    for path in candidates:
+                        if path.is_file():
+                            inside_project(source, str(path), "godot-cpp library").unlink()
+        for cfg, candidates, argv in commands:
+            print(f"Building godot-cpp ({target}/{architecture}/{cfg})...")
+            self.run(argv, source, env)
+            if not self.dry and (not sentinel.is_file() or not any(p.is_file() for p in candidates)):
+                raise BuildError(f"SCons did not produce expected godot-cpp {cfg} library and bindings")
+
+    def publish(self, library, destinations):
+        print(f"GDExtension source: {library}")
+        for output in destinations:
+            print(f"GDExtension ready: {output}")
+        if self.dry:
+            return
+        if not library.is_file():
+            raise BuildError(f"Expected GDExtension library not found: {library}")
+        digest = file_hash(library)
+        for output in destinations:
+            output.parent.mkdir(parents=True, exist_ok=True)
+            if not output.is_file() or file_hash(output) != digest:
+                shutil.copy2(library, output)
+            if file_hash(output) != digest:
+                raise BuildError(f"Published library verification failed: {output}")
+
+
+    def build_extension(self, target, cfg, clean=False, native_host=False):
+        item = self.data["platforms"][target]
+        v = self.variables(target, cfg)
+        architecture = v["architecture"]
+        backend = self.extension["backend"]
+        env = dict(self.env)
+        toolchain = None if native_host else (self.args.cmake_toolchain_file or item.get("cmakeToolchainFile") or env.get("CMAKE_TOOLCHAIN_FILE"))
+        if toolchain:
+            toolchain = str((self.root / expand(toolchain, v)).resolve())
+            if not Path(toolchain).is_file():
+                raise BuildError(f"CMake toolchain file not found: {toolchain}")
+        if native_host:
+            env.pop("CMAKE_TOOLCHAIN_FILE", None)
+        cross = target != self.host or bool(toolchain)
+        if cross and backend == "cmake" and not toolchain:
+            raise BuildError(f"Cross-compiling for {PLATFORM_NAMES[target]} requires a CMake toolchain file")
+        deployment_target = (self.args.macos_deployment_target if target == self.args.platform else None) or item.get("macosDeploymentTarget", "10.15")
+        for required in [("CMakeLists.txt" if backend == "cmake" else "SConstruct"), *self.extension.get("requiredFiles", [])]:
+            if not inside_project(self.source, expand(required, v), "required file").is_file():
+                raise BuildError(f"Missing required file {self.source / required}; initialize dependencies first")
+        self.ensure_bindings(target, architecture, cross=cross, deployment_target=deployment_target)
+        generator = "SCons"
+        if backend == "cmake":
+            requested = (None if native_host and toolchain else self.args.cmake_generator) or item.get("cmakeGenerator")
+            if native_host and self.args.cmake_toolchain_file:
+                requested = item.get("cmakeGenerator")
+            requested = requested or env.get("CMAKE_GENERATOR")
+            if target == self.host == "windows" and not cross and (not requested or requested.startswith("Ninja")):
+                env = self.msvc_environment(env, architecture)
+            cmake = self.tool("cmake", env, v)
+            generator = self.choose_generator(requested, env, cmake, cross)
+        v = self.variables(target, cfg, generator)
+        name = expand(self.extension.get("libraryName", "{target}.{platformId}.{configuration_lower}.{architecture}{libraryExtension}"), v)
+        if not name or Path(name).name != name or name in (".", "..") or "/" in name or "\\" in name:
+            raise BuildError("libraryName must be a single filename")
+        v["libraryName"] = name
+        v["cmakeDir"] = str(self.path(self.data["paths"]["cmake"], v, "CMake build directory"))
+        v["artifacts"] = str(self.path(self.data["paths"]["artifacts"], v, "artifact directory"))
+        artifact = inside_project(Path(v["artifacts"]), name, "artifact file")
+        deployed = inside_project(self.deployment, name, "deployed file")
+        library = self.path(self.extension["librarySource"], v, "linked library")
+        if backend == "cmake":
+            build_dir = Path(v["cmakeDir"])
+            if build_dir == self.source or build_dir in self.source.parents:
+                raise BuildError("CMake build directory must not contain extension source")
+            reset = clean
+            cache = build_dir / "CMakeCache.txt"
+            if cache.is_file():
+                match = re.search(r"^CMAKE_TOOLCHAIN_FILE:[^=]+=(.*)$", cache.read_text(encoding="utf-8", errors="replace"), re.MULTILINE)
+                previous = match.group(1).strip() if match else ""
+                if normalized_path(previous) != normalized_path(toolchain):
+                    print("CMake toolchain changed; refreshing the build tree.")
+                    reset = True
+            configure = [*cmake, "-S", str(self.source), "-B", str(build_dir),
+                         "-DCMAKE_BUILD_TYPE=" + cfg, "-G", generator]
+            if target == "windows" and generator.startswith("Visual Studio"):
+                vs_arch = {"x86_64": "x64", "x86_32": "Win32", "arm64": "ARM64"}.get(architecture, architecture)
+                configure += ["-A", vs_arch]
+            if toolchain:
+                configure += ["-DCMAKE_TOOLCHAIN_FILE=" + toolchain]
+            if target == "macos":
+                configure += ["-DCMAKE_OSX_ARCHITECTURES=" + ("x86_64;arm64" if architecture == "universal" else architecture),
+                              "-DCMAKE_OSX_DEPLOYMENT_TARGET=" + deployment_target]
+            configure += [expand(a, v) for a in self.extension.get("cmakeArguments", []) + item.get("cmakeArguments", [])]
+            if reset:
+                configure += ["--fresh"]
+            print(f"Configuring C++ GDExtension ({PLATFORM_NAMES[target]}/{cfg})...")
+            self.run(configure, self.source, env)
+            argv = [*cmake, "--build", str(build_dir), "--config", cfg,
+                    "--target", self.extension.get("buildTarget", self.extension["target"]), "--parallel", str(self.args.jobs)]
+            if reset:
+                argv += ["--clean-first"]
+            self.run(argv, self.source, env)
+        else:
+            scons = self.tool("scons", env, v)
+            argv = [*scons, *[expand(a, v) for a in self.extension.get("sconsArguments", []) + item.get("sconsArguments", [])]]
+            if clean:
+                self.run([*argv, "--clean"], self.source, env)
+            self.run(argv, self.source, env)
+        self.publish(library, (artifact, deployed))
+
+    def godot(self, v):
+        configured = self.data.get("tools", {}).get("godot")
+        override = self.args.godot_path or (self.env.get("GODOT_PATH") if not configured else None)
+        if self.args.interactive and getattr(self.args, "customize", False):
+            override = ask_path("Godot executable path", override, required=False) or override
+        if override or configured:
+            result = self.tool("godot", self.env, v, override)
+        else:
+            result = None
+            for name in ("godot_console", "godot4_console", "godot", "godot4"):
+                result = self.tool("godot", self.env, v, name, optional=True)
+                if result:
+                    break
+            if result is None and self.args.interactive:
+                print("Godot was not found in PATH or GODOT_PATH.")
+                result = self.tool("godot", self.env, v, ask_path("Godot executable path", required=True))
+            if result is None:
+                raise BuildError("Godot not found. Specify --godot-path, GODOT_PATH, or tools.godot", 127)
+        if self.host == "windows" and len(result) == 1:
+            path = Path(result[0])
+            if path.suffix.lower() == ".exe" and not path.stem.lower().endswith("_console"):
+                console = path.with_name(path.stem + "_console.exe")
+                if console.is_file():
+                    result = (str(console),)
+        return result
+
+    def export_destination(self, target, cfg):
+        item = self.data["platforms"][target]
+        v = self.variables(target, cfg)
+        extension = {"windows": ".exe", "linux": "." + v["architecture"],
+                     "macos": ".dmg" if self.host == "macos" else ".zip"}[target]
+        v["exportExtension"] = extension
+        name = expand(item.get("exportFile", "{projectName}{exportExtension}"), v)
+        if not name or Path(name).name != name or name in (".", "..") or "/" in name or "\\" in name:
+            raise BuildError("exportFile must be a single filename")
+        folder = self.path(self.data["paths"]["export"], v, "export directory")
+        inside_project(self.export_root, str(folder), "export directory")
+        return inside_project(folder, name, "export file")
+
+    def wait_output(self, path):
+        if self.dry:
+            return
+        while not windows_output_available(path):
+            if not self.args.interactive:
+                raise BuildError(f"Export file is in use: {path}. Close the application first.")
+            print(f"Export file is in use: {path}. Close the application first.")
+            if menu("Export file unavailable:", ["Retry"]) != 0:
+                raise Cancelled()
+
+    def execute(self):
+        a = self.args
+        target, cfg, operation = a.platform, a.configuration, a.operation
+        item = self.data["platforms"][target]
+        print(f"\nBuild summary\n  Platform: {PLATFORM_NAMES[target]}\n  Architecture: {a.macos_architecture or item['architecture']}"
+              f"\n  Build type: {'Debug + Release' if operation == 'rebuild-bindings' else cfg}"
+              f"\n  Operation: {operation}\n  Parallel jobs: {a.jobs}\n  CMake generator: {a.cmake_generator or item.get('cmakeGenerator', 'Automatic')}\n", flush=True)
+        exporting = operation in ("export", "clean-export")
+        clean = operation == "clean-export"
+        deployment = a.macos_deployment_target or item.get("macosDeploymentTarget", "10.15")
+        if not (self.project / "project.godot").is_file():
+            raise BuildError(f"Missing project.godot in {self.project}")
+        if operation != "rebuild-bindings":
+            variables = self.variables(target, cfg)
+            backend = self.extension["backend"]
+            required = ["CMakeLists.txt" if backend == "cmake" else "SConstruct",
+                        *self.extension.get("requiredFiles", [])]
+            for name in required:
+                if not inside_project(self.source, expand(name, variables), "required file").is_file():
+                    raise BuildError(f"Missing required file: {name}. Initialize dependencies first.")
+            if backend == "cmake":
+                toolchain = a.cmake_toolchain_file or item.get("cmakeToolchainFile") or self.env.get("CMAKE_TOOLCHAIN_FILE")
+                if target != self.host and not toolchain:
+                    raise BuildError(f"Cross-compiling for {PLATFORM_NAMES[target]} requires a CMake toolchain file")
+                if toolchain and not (self.root / expand(toolchain, variables)).resolve().is_file():
+                    raise BuildError(f"CMake toolchain file not found: {toolchain}")
+                self.tool("cmake", self.env, variables)
+        if exporting:
+            preset = item.get("exportPreset")
+            preset_file = self.project / "export_presets.cfg"
+            if not preset or not preset_file.is_file():
+                raise BuildError(f"Export preset not configured for {PLATFORM_NAMES[target]}")
+            if preset not in re.findall(r'^name\s*=\s*"([^"]+)"', preset_file.read_text(encoding="utf-8-sig"), re.MULTILINE):
+                raise BuildError(f"Godot export preset not found: {preset}")
+            output = self.export_destination(target, cfg)
+            godot = self.godot(self.variables(target, cfg))
+            print(f"Godot: {godot[0]}\nExport destination: {output}")
+            self.wait_output(output)
+        if operation == "rebuild-bindings" or (clean and "godotCpp" in self.data):
+            if target != self.host or a.cmake_toolchain_file or item.get("cmakeToolchainFile"):
+                print("Cross-compiling godot-cpp requires compatible SCons compiler tools; CMake toolchain files do not configure SCons.")
+            self.ensure_bindings(target, a.macos_architecture or item["architecture"],
+                                 cross=target != self.host or bool(a.cmake_toolchain_file or item.get("cmakeToolchainFile")),
+                                 force=True, clean=clean or (a.godot_cpp_rebuild_mode or "clean") == "clean",
+                                 deployment_target=deployment)
+        if operation == "rebuild-bindings":
+            return
+        cross = target != self.host or bool(a.cmake_toolchain_file or item.get("cmakeToolchainFile") or self.env.get("CMAKE_TOOLCHAIN_FILE"))
+        if exporting and (cross or cfg == "Release"):
+            if not self.data["platforms"].get(self.host, {}).get("enabled"):
+                raise BuildError(f"Export requires a configured and enabled host Debug GDExtension ({PLATFORM_NAMES[self.host]})")
+            self.build_extension(self.host, "Debug", clean, native_host=True)
+        self.build_extension(target, cfg, clean)
+        if exporting:
+            if not self.dry:
+                output.parent.mkdir(parents=True, exist_ok=True)
+                ignore_file = self.export_root / ".gdignore"
+                if not ignore_file.exists():
+                    ignore_file.touch()
+            self.wait_output(output)
+            previous = output.stat().st_mtime_ns if not self.dry and output.is_file() else None
+            print(f"Exporting {preset} ({cfg})...")
+            self.run((*godot, "--headless", "--path", str(self.project),
+                      "--export-" + cfg.lower(), preset, str(output)), self.project, self.env)
+            if not self.dry and (not output.is_file() or output.stat().st_size == 0):
+                raise BuildError(f"Godot did not produce the expected file: {output}")
+            if not self.dry and previous is not None and output.stat().st_mtime_ns == previous:
+                raise BuildError(f"Godot did not update the existing export: {output}")
+            print(f"Export completed: {output}" if not self.dry else f"Expected export: {output}")
+
+
+def make_parser():
+    parser = argparse.ArgumentParser(description="Portable Godot C++ build and export runner")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--interactive", action="store_true", help="Show interactive menus")
+    mode.add_argument("--non-interactive", action="store_true", help="Never prompt for input")
+    parser.add_argument("--project-root", default=".", help="Workspace directory (default: current directory)")
+    parser.add_argument("--config", help=f"Project-relative configuration (default: {CONFIG_NAME})")
+    parser.add_argument("--operation", help="build, export, rebuild-bindings, clean-export, or configured operation")
+    parser.add_argument("--configuration", choices=("Debug", "Release"))
+    parser.add_argument("--platform", type=platform_id, help="Target platform: windows, macos, or linux (case-insensitive)")
+    parser.add_argument("--jobs", type=positive_int, default=os.cpu_count() or 1)
+    parser.add_argument("--cmake-generator")
+    parser.add_argument("--cmake-toolchain-file")
+    parser.add_argument("--godot-path")
+    parser.add_argument("--godot-cpp-rebuild-mode", choices=("clean", "incremental"))
+    parser.add_argument("--debug-symbols-for-release", action="store_true")
+    parser.add_argument("--macos-architecture", choices=("universal", "x86_64", "arm64"))
+    parser.add_argument("--macos-deployment-target")
+    parser.add_argument("--dry-run", action="store_true", help="Print commands without executing or writing files")
+    parser.add_argument("--validate-config", action="store_true")
+    parser.add_argument("--source-dir")
+    parser.add_argument("--configure-preset")
+    parser.add_argument("--build-preset")
+    parser.add_argument("--scons", action="store_true")
+    parser.add_argument("--scons-arg", action="append", default=[])
+    return parser
+
+
+def main(argv=None):
+    raw = list(sys.argv[1:] if argv is None else argv)
+    a = make_parser().parse_args(raw)
+    try:
+        root = Path(a.project_root).expanduser().resolve()
+        if not root.is_dir():
+            raise BuildError(f"Project directory does not exist: {root}")
+        host = PLATFORM_IDS.get(platform.system().lower())
+        if not host:
+            raise BuildError("Unsupported host platform")
+        a.explicit_configuration = a.configuration is not None
+        a.configuration = a.configuration or "Debug"
+        a.platform = a.platform or host
+        a.operation = a.operation or "build"
+        if not a.operation.strip():
+            raise BuildError("Operation must not be empty")
+        config = inside_project(root, a.config or CONFIG_NAME, "configuration path")
+        fallback = any((a.source_dir, a.configure_preset, a.build_preset, a.scons, a.scons_arg))
+        v = {"project_root": str(root), "configuration": a.configuration,
+             "configuration_lower": a.configuration.lower(), "platform": PLATFORM_NAMES[a.platform],
+             "platform_lower": a.platform, "platformName": PLATFORM_NAMES[a.platform],
+             "platformId": a.platform, "jobs": str(a.jobs)}
+        if config.is_file():
+            if fallback:
+                raise BuildError("Project configuration exists; do not combine it with explicit fallback options")
+            data = read_json(config)
+            if isinstance(data, dict) and data.get("version") == 2:
+                data = load_native(config)
+                if a.validate_config:
+                    print(f"Configuration valid: {config}")
+                    return 0
+                # Root/config-only invocations also open the menu in a real terminal.
+                mode_only = not any(word.startswith("--") and word.split("=")[0] not in
+                                    ("--project-root", "--config") for word in raw)
+                a.interactive = a.interactive or (mode_only and not a.non_interactive and sys.stdin.isatty())
+                # A bare invocation is interactive even when input is piped (e.g. scripted menu tests).
+                if not raw:
+                    a.interactive = True
+                if a.interactive:
+                    print(f"\n========================================\n {data['project']['name']} - Build & Export\n========================================")
+                    choose_interactive(a, data, host)
+                if a.operation in data.get("operations", {}):
+                    native = NativeBuild(root, data, a, host)
+                    if a.platform not in data["platforms"] or not data["platforms"][a.platform]["enabled"]:
+                        raise BuildError(f"Platform not enabled: {PLATFORM_NAMES[a.platform]}")
+                    return run_steps(operation_steps(root, data, a.operation,
+                                                     native.variables(a.platform, a.configuration)), a.dry_run)
+                if a.operation not in STANDARD_OPERATIONS:
+                    raise BuildError(f"Operation '{a.operation}' is not configured")
+                validate_options(a, data, host)
+                NativeBuild(root, data, a, host).execute()
+                print("Dry run: no commands executed." if a.dry_run else "Build operation completed successfully.", flush=True)
+                return 0
+            if a.interactive:
+                raise BuildError("Interactive mode requires a version 2 configuration")
+            if a.validate_config:
+                load_config(config)
+                print(f"Configuration valid: {config}")
+                return 0
+            return run_steps(config_steps(root, config, a.operation, v), a.dry_run)
+        if a.config or a.validate_config:
+            raise BuildError(f"Specified configuration does not exist: {config}")
+        if a.interactive:
+            raise BuildError("Interactive mode requires a version 2 configuration")
+        return run_steps(fallback_steps(a, root, v), a.dry_run)
+    except Cancelled:
+        print("Cancelled.")
+        return 0
+    except BuildError as exc:
+        print(f"Error: {exc}", file=sys.stderr, flush=True)
+        return exc.code
+    except (OSError, UnicodeError) as exc:
+        print(f"Error: {exc}", file=sys.stderr, flush=True)
+        return 1
+    except KeyboardInterrupt:
+        print("Build interrupted.", file=sys.stderr, flush=True)
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+

@@ -1,0 +1,24 @@
+{
+    "version": 2,
+    "project": {"name": "MyGodotProject", "root": "."},
+    "gdExtension": {
+        "sourceDirectory": "Native",
+        "target": "MyExtension",
+        "backend": "cmake",
+        "deploymentDirectory": "bin",
+        "librarySource": "{cmakeDir}/{libraryName}",
+        "cmakeArguments": []
+    },
+    "godotCpp": {"sourceDirectory": "Native/Dependencies/godot-cpp"},
+    "paths": {
+        "cmake": "{extensionRoot}/Build/CMake/{generator}/{platformName}/{architecture}/{configuration}",
+        "artifacts": "{extensionRoot}/Build/{platformName}/{architecture}/{configuration}",
+        "exportRoot": "Export",
+        "export": "{exportRoot}/{platformName}/{architecture}/{configuration}"
+    },
+    "platforms": {
+        "windows": {"enabled": true, "architecture": "x86_64", "exportPreset": "Windows Desktop"},
+        "macos": {"enabled": true, "architecture": "universal", "exportPreset": "macOS"},
+        "linux": {"enabled": true, "architecture": "x86_64", "exportPreset": "Linux"}
+    }
+}
