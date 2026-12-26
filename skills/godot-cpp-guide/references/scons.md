@@ -37,7 +37,9 @@ Clean mode removes only SCons targets and matching library flavors for the selec
 
 ## Compact desktop templates
 
-The optional Compact profile targets native 2D GDExtensions using Godot 4.6.2, OpenGL, advanced text shaping and SVG/JPG/WebP/BMP decoding. It omits 3D, physics, navigation, GDScript, Vulkan, Metal and D3D12. Confirm the project can run with these modules. Git and SCons are required. The first build downloads the pinned upstream Godot sources and verifies the static AccessKit SDK checksum. The build checks the source revision and clean working tree before and after compilation.
+The Compact profile targets Godot 4.x native 2D GDExtensions using OpenGL, advanced text shaping and image decoding. It disables 3D, GDScript and non-OpenGL renderers. The script checks SCons options in the selected release before disabling 2D physics and navigation or using `optimize=size_extra`. Older releases may retain extra features. Confirm that the project can run with the selected modules.
+
+The first build resolves the exact upstream `X.Y[.Z]-stable` Git tag. Subsequent builds verify the cached tag, revision, origin and clean source tree. If the engine supports AccessKit, the build reads the required version from the upstream installer or platform workflow and verifies the SDK against a known SHA-256 or the official GitHub release asset digest. Each version has a separate source and object cache. Building a different version updates the active template in `Build/CompactTemplates/` and exports share the `Release-Compact` output directory. A listed tag is not a guarantee of toolchain or extension compatibility.
 
 Set `compactExportPreset` in the corresponding platform object, for example `"compactExportPreset": "Windows Desktop Compact"`. In Godot, duplicate the platform's export preset and set its Release template under `res://<extension-directory>/Build/CompactTemplates/` as follows.
 

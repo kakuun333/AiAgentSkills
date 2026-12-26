@@ -210,8 +210,15 @@ OPERATION_LABELS = (
     "Clean and rebuild everything, then export",
 )
 LIBRARY_EXTENSIONS = {"windows": ".dll", "macos": ".dylib", "linux": ".so"}
-COMPACT_TAG = "4.6.2-stable"
-COMPACT_REVISION = "001aa128b1cd80dc4e47e823c360bccf45ed6bad"
+GODOT_REPOSITORY = "https://github.com/godotengine/godot.git"
+# Previously verified SDK hashes. Other versions use the upstream release asset digest.
+ACCESSKIT_DIGESTS = {
+    "0.17.0": "053ce758ae9a84c4870ebc64894ab8798773fcca221840f262001e0eaa305b18",
+    "0.22.3": "41b30b1382d03b225b6f7e8721269a32557a68065804f3797bdffc34a3273498",
+    "0.23.1": "b9b42ccf2443c880afdb69057347c0d359e10865e29c35bff92ef7a4981ec3f7",
+    "0.21.2": "02a08691b78fc6f8f88f6546e997b9f90b4ecbedf5ca5c621dbab144a4b18964",
+    "0.18.0": "967c457e13c6adbe43f875b3c3bd9984e9e0e8e9708a1e82f396ea0364b5e593",
+}
 COMPACT_TEMPLATES = {
     "windows": "godot.windows.template_release.x86_64.exe",
     "macos": "godot_macos.zip",
@@ -328,6 +335,29 @@ def ask_path(prompt, current=None, required=False):
         print("File not found. Enter a valid path.")
 
 
+def release_version(value):
+    match = re.fullmatch(r"4\.(0|[1-9]\d*)(?:\.(0|[1-9]\d*))?(?:-stable)?", value)
+    if not match:
+        raise argparse.ArgumentTypeError("Expected a stable Godot 4.x version, e.g. 4.7 or 4.5.1-stable")
+    minor, patch = match.groups()
+    return "4." + minor + ("." + patch if patch and patch != "0" else "")
+
+
+def version_key(version):
+    return tuple(map(int, version.split(".")))
+
+
+def official_versions():
+    result = subprocess.run(["git", "ls-remote", "--tags", "--refs", GODOT_REPOSITORY, "refs/tags/4.*-stable"],
+                            stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    if result.returncode:
+        raise BuildError(f"Cannot list official Godot tags: {result.stderr.strip()}")
+    versions = re.findall(r"refs/tags/(4\.\d+(?:\.\d+)?)-stable$", result.stdout, re.MULTILINE)
+    if not versions:
+        raise BuildError("No stable Godot 4.x tags found")
+    return sorted(versions, key=version_key, reverse=True)
+
+
 def choose_interactive(args, data, host):
     ordered = [p for p in PLATFORM_NAMES if p in data["platforms"]]
     enabled = [p for p in ordered if data["platforms"][p]["enabled"] or data["platforms"][p].get("compactExportPreset")]
@@ -372,6 +402,21 @@ def choose_interactive(args, data, host):
         choice = variants[menu("Select export variant:", variants)]
         args.compact = choice != "Standard"
         args.template_only = choice == "Compact template only"
+    if args.compact and not args.godot_version:
+        choices = ["Detect from the Godot editor", "Enter a stable 4.x version"]
+        if not args.dry_run:
+            choices.append("Browse official stable releases (online)")
+        selection = menu("Select Godot version:", choices)
+        if selection == 1:
+            while True:
+                try:
+                    args.godot_version = release_version(input_line("Godot version (e.g. 4.7.2)"))
+                    break
+                except argparse.ArgumentTypeError as exc:
+                    print(exc)
+        elif selection == 2:
+            versions = official_versions()
+            args.godot_version = versions[menu("Select a stable release:", versions)]
     if args.compact and not args.explicit_jobs:
         args.jobs = min(args.jobs, 8)
     if bindings_only:
@@ -417,6 +462,8 @@ def validate_options(args, config, host):
     if args.platform not in config["platforms"]:
         raise BuildError(f"Platform not configured: {PLATFORM_NAMES[args.platform]}")
     item = config["platforms"][args.platform]
+    if args.godot_version and not args.compact:
+        raise BuildError("--godot-version requires --compact or --template-only")
     if args.compact:
         if args.operation not in ("export", "clean-export") or args.configuration != "Release":
             raise BuildError("Compact mode requires a Release export or clean-export")
@@ -491,13 +538,39 @@ def windows_output_available(path):
 
 
 
-def prepare_accesskit(build, target):
+def accesskit_version(engine, target):
+    # Read upstream metadata as text. The old workflows predate install_accesskit.py.
+    installer = engine / "misc/scripts/install_accesskit.py"
+    workflow = engine / f".github/workflows/{target}_builds.yml"
+    for path, pattern in ((installer, r"""(?m)^ac_version\s*=\s*["']([\d.]+(?:-\d+)?)["']"""),
+                          (workflow, r"accesskit-c-(\d+\.\d+\.\d+(?:-\d+)?)")):
+        if path.is_file():
+            match = re.search(pattern, path.read_text(encoding="utf-8"))
+            if match:
+                return match[1]
+    raise BuildError(f"Unable to identify the required AccessKit SDK from {engine}")
+
+
+def sdk_checksum(version, filename):
+    if version in ACCESSKIT_DIGESTS:
+        return bytes.fromhex(ACCESSKIT_DIGESTS[version])
+    url = f"https://api.github.com/repos/godotengine/godot-accesskit-c-static/releases/tags/{version}"
+    with urllib.request.urlopen(url, timeout=30) as response:
+        assets = json.load(response)["assets"]
+    for asset in assets:
+        digest = asset.get("digest") or ""
+        if asset["name"] == filename and re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+            return bytes.fromhex(digest.split(":")[1])
+    raise BuildError(f"No verified SHA-256 available for {filename}")
+
+
+def prepare_accesskit(sdk, target, version):
     """Use the static SDK from the pinned Godot desktop workflows."""
-    sdk = build / "accesskit-c-0.21.2"
+    build = sdk.parent
     archive = build / (sdk.name + ".zip")
-    digest = bytes.fromhex("02a08691b78fc6f8f88f6546e997b9f90b4ecbedf5ca5c621dbab144a4b18964")
+    digest = sdk_checksum(version, archive.name)
     if not archive.exists():
-        url = "https://github.com/godotengine/godot-accesskit-c-static/releases/download/0.21.2/" + archive.name
+        url = f"https://github.com/godotengine/godot-accesskit-c-static/releases/download/{version}/{archive.name}"
         print(f"Downloading {url}", flush=True)
         with tempfile.TemporaryDirectory(dir=build) as temp:
             download = Path(temp) / archive.name
@@ -808,13 +881,40 @@ class NativeBuild:
                 print("Godot was not found in PATH or GODOT_PATH.")
                 result = self.tool("godot", self.env, v, ask_path("Godot executable path", required=True))
             if result is None:
+                if self.args.template_only:
+                    raise BuildError("No Godot editor found. Supply --godot-version for an editor-free template build.", 127)
                 raise BuildError("Godot not found. Specify --godot-path, GODOT_PATH, or tools.godot", 127)
+        if self.args.godot_version and len(result) == 1 and not self.args.godot_path and not configured and not getattr(self.args, "customize", False):
+            # Prefer a matching sibling of the configured editor, never replace an explicit path.
+            editor = Path(result[0])
+            sibling = editor.with_name(re.sub(r"(?<=Godot_v)\d+\.\d+(?:\.\d+)?(?=-stable)",
+                                              self.args.godot_version, editor.name))
+            if sibling != editor and sibling.is_file():
+                result = (str(sibling),)
         if self.host == "windows" and len(result) == 1:
             path = Path(result[0])
             if path.suffix.lower() == ".exe" and not path.stem.lower().endswith("_console"):
                 console = path.with_name(path.stem + "_console.exe")
                 if console.is_file():
                     result = (str(console),)
+        if self.args.compact and not self.dry:
+            actual = self.probe((*result, "--version"), self.env).strip()
+            match = re.search(r"(?m)^(4\.\d+(?:\.\d+)?)\.stable(?:\.|$)", actual)
+            if not match:
+                raise BuildError(f"Expected a stable Godot 4.x editor at {result[0]}, found {actual!r}")
+            detected = release_version(match[1])
+            if self.args.godot_version and detected != self.args.godot_version:
+                raise BuildError(f"Compact requires Godot {self.args.godot_version}-stable, found {actual!r} "
+                                 f"at {result[0]}. Specify the matching editor with --godot-path.")
+            self.args.godot_version = detected
+            print(f"Detected Godot editor: {actual} ({result[0]})")
+        if self.args.godot_version and not self.args.template_only:
+            for extension in self.deployment.glob("*.gdextension"):
+                minimum = re.search(r'(?m)^\s*compatibility_minimum\s*=\s*"(4\.\d+(?:\.\d+)?)"',
+                                    extension.read_text(encoding="utf-8-sig"))
+                if minimum and version_key(self.args.godot_version) < version_key(release_version(minimum[1])):
+                    raise BuildError(f"{extension.name} requires Godot {minimum[1]} or newer. "
+                                     "Use --template-only to build the older engine without exporting this project.")
         return result
 
     def export_destination(self, target, cfg):
@@ -842,40 +942,101 @@ class NativeBuild:
 
     def compact_template(self, target):
         build = inside_project(self.root, str(self.source / "Build"), "compact build directory")
-        engine = build / "GodotTemplate462"
+        version = self.args.godot_version
+        if self.dry and not version:
+            print("Would query the editor with --version and build the matching official 4.x-stable tag. "
+                  "Pass --godot-version for a version-specific preview.")
+            return
+        tag = version + "-stable"
+        # Reuse the original 4.6.2 cache. Other releases have independent source and object trees.
+        engine = build / ("GodotTemplate462" if version == "4.6.2" else f"GodotTemplate-{version}")
+        print(f"Godot source: {tag}", flush=True)
         destination = build / "CompactTemplates" / COMPACT_TEMPLATES[target]
         scons = self.tool("scons", self.env, self.variables(target, "Release"))
         git = self.tool("git", self.env, {})
 
         def check_source():
             revision = self.probe((*git, "-C", str(engine), "rev-parse", "HEAD"), self.env).strip()
-            if revision != COMPACT_REVISION:
-                raise BuildError(f"Expected Godot {COMPACT_TAG} at {COMPACT_REVISION} in {engine}, found {revision}")
+            if revision != expected_revision:
+                raise BuildError(f"Expected Godot {tag} at {expected_revision} in {engine}, found {revision}")
             if self.probe((*git, "-C", str(engine), "status", "--porcelain"), self.env).strip():
                 raise BuildError(f"Expected unmodified Godot sources in {engine}")
 
         if not self.dry:
             build.mkdir(parents=True, exist_ok=True)
         if not engine.exists():
-            self.run((*git, "clone", "--depth", "1", "--branch", COMPACT_TAG, "--single-branch",
-                      "https://github.com/godotengine/godot.git", str(engine)), build, self.env)
+            if not self.dry:
+                refs = self.probe((*git, "ls-remote", "--tags", GODOT_REPOSITORY,
+                                   f"refs/tags/{tag}", f"refs/tags/{tag}^{{}}"), self.env)
+                if not refs.strip():
+                    raise BuildError(f"No official {tag} tag. Check --list-godot-versions.")
+                revisions = dict(reversed(line.split()) for line in refs.splitlines())
+                expected_revision = revisions.get(f"refs/tags/{tag}^{{}}") or revisions[f"refs/tags/{tag}"]
+            self.run((*git, "clone", "--depth", "1", "--branch", tag, "--single-branch",
+                      GODOT_REPOSITORY, str(engine)), build, self.env)
+        elif not self.dry:
+            remote = self.probe((*git, "-C", str(engine), "config", "--get", "remote.origin.url"), self.env).strip()
+            if remote != GODOT_REPOSITORY:
+                raise BuildError(f"Unexpected Godot cache origin in {engine}: {remote}")
+            expected_revision = self.probe((*git, "-C", str(engine), "rev-parse",
+                                            f"refs/tags/{tag}^{{commit}}"), self.env).strip()
         if not self.dry:
+            pin = build / f"godot-{tag}.revision"
+            if pin.exists() and pin.read_text(encoding="ascii").strip() != expected_revision:
+                raise BuildError(f"Godot release {tag} no longer matches the cached revision in {pin}")
             check_source()
-            prepare_accesskit(build, target)
+            if not pin.exists():
+                pin.write_text(expected_revision + "\n", encoding="ascii")
+            print(f"Verified {tag} at {expected_revision}", flush=True)
+        sconstruct = engine / "SConstruct"
+        platform_name = "linuxbsd" if target == "linux" else target
+        flags = ""
+        if sconstruct.is_file():
+            flags = sconstruct.read_text(encoding="utf-8") + (engine / "platform" / platform_name / "detect.py").read_text(encoding="utf-8")
+
+        def supports(option, since):
+            if not flags:
+                return version_key(version) >= since  # Offline preview of an uncached version.
+            return f'"{option}"' in flags or f"'{option}'" in flags
+
         modules = ("text_server_adv", "freetype", "svg", "jpg", "webp", "bmp", "mbedtls")
         options = [
-            *scons, "platform=" + ("linuxbsd" if target == "linux" else target), "target=template_release",
-            "optimize=size_extra", "lto=full", "graphite=no", "production=no",
-            "accesskit_sdk_path=" + (build / "accesskit-c-0.21.2").as_posix(), "vulkan=no", "opengl3=yes",
-            "disable_3d=yes", "disable_physics_2d=yes", "disable_navigation_2d=yes",
+            *scons, "platform=" + platform_name, "target=template_release",
+            "optimize=size_extra" if supports("size_extra", (4, 5)) else "optimize=size",
+            "lto=full", "graphite=no", "production=no", "vulkan=no", "opengl3=yes", "disable_3d=yes",
             "modules_enabled_by_default=no", *(f"module_{name}_enabled=yes" for name in modules),
             f"-j{self.args.jobs}",
         ]
+        for option in ("disable_physics_2d", "disable_navigation_2d"):
+            if supports(option, (4, 5)):
+                options.append(option + "=yes")
+        if supports("accesskit_sdk_path", (4, 5)):
+            if flags:
+                sdk_version = accesskit_version(engine, target)
+                sdk = build / f"accesskit-c-{sdk_version}"
+                print(f"AccessKit {sdk_version}")
+                if not self.dry:
+                    prepare_accesskit(sdk, target, sdk_version)
+                options.append("accesskit_sdk_path=" + sdk.as_posix())
+            else:
+                print("Would resolve the AccessKit SDK from the selected release after checkout.")
         if target == "macos":
-            self.run([*options, "metal=no", "arch=x86_64"], engine, self.env)
-            self.run([*options, "metal=no", "arch=arm64", "generate_bundle=yes"], engine, self.env)
+            if supports("metal", (4, 4)):
+                options.append("metal=no")
+            bundle = supports("generate_bundle", (4, 3))
+            self.run([*options, "arch=x86_64"], engine, self.env)
+            self.run([*options, "arch=arm64"] + (["generate_bundle=yes"] if bundle else []), engine, self.env)
+            if not bundle and not self.dry:
+                with tempfile.TemporaryDirectory(dir=build) as tmp:
+                    app = Path(tmp) / "macos_template.app"
+                    shutil.copytree(engine / "misc/dist/macos_template.app", app)
+                    executable = app / "Contents/MacOS/godot_macos_release.universal"
+                    executable.parent.mkdir(exist_ok=True)
+                    self.run(["lipo", "-create", "bin/godot.macos.template_release.x86_64",
+                              "bin/godot.macos.template_release.arm64", "-output", str(executable)], engine, self.env)
+                    shutil.make_archive(str(engine / "bin/godot_macos"), "zip", tmp, app.name)
         else:
-            if target == "windows":
+            if target == "windows" and supports("d3d12", (4, 3)):
                 options.append("d3d12=no")
             self.run([*options, "arch=x86_64"], engine, self.env)
         if self.dry:
@@ -917,6 +1078,8 @@ class NativeBuild:
               f"\n  Build type: {'Debug + Release' if operation == 'rebuild-bindings' else cfg}"
               f"\n  Operation: {'Compact template only' if a.template_only else operation}\n  Parallel jobs: {a.jobs}")
         if a.template_only:
+            if not a.godot_version and not self.dry:
+                self.godot(self.variables(target, cfg))
             self.compact_template(target)
             return
         if exporting:
@@ -1006,7 +1169,10 @@ def make_parser():
     parser.add_argument("--operation", help="build, export, rebuild-bindings, clean-export, or configured operation")
     parser.add_argument("--configuration", choices=("Debug", "Release"))
     parser.add_argument("--platform", type=platform_id, help="Target platform: windows, macos, or linux (case-insensitive)")
-    parser.add_argument("--compact", action="store_true", help="Build a compact Godot 4.6.2 2D template and export Release")
+    parser.add_argument("--compact", action="store_true", help="Build a compact Godot 2D template and export Release")
+    parser.add_argument("--godot-version", type=release_version, metavar="4.X[.Y]",
+                        help="Stable version for Compact (default: detect from godot --version)")
+    parser.add_argument("--list-godot-versions", action="store_true", help="List official stable 4.x tags and exit")
     parser.add_argument("--template-only", action="store_true", help="Build only the compact template (implies --compact)")
     parser.add_argument("--jobs", type=positive_int, help="Parallel jobs (CPU count, capped at 8 by default for Compact)")
     parser.add_argument("--cmake-generator")
@@ -1030,6 +1196,12 @@ def main(argv=None):
     raw = list(sys.argv[1:] if argv is None else argv)
     a = make_parser().parse_args(raw)
     try:
+        if a.list_godot_versions:
+            if a.dry_run:
+                print(f"Would list stable Godot 4.x tags from {GODOT_REPOSITORY}")
+            else:
+                print("\n".join(official_versions()))
+            return 0
         root = Path(a.project_root).expanduser().resolve()
         if not root.is_dir():
             raise BuildError(f"Project directory does not exist: {root}")
@@ -1049,7 +1221,7 @@ def main(argv=None):
         if not a.operation.strip():
             raise BuildError("Operation must not be empty")
         config = inside_project(root, a.config or CONFIG_NAME, "configuration path")
-        if a.compact and not config.is_file():
+        if (a.compact or a.godot_version) and not config.is_file():
             raise BuildError("Compact builds require a version 2 configuration")
         fallback = any((a.source_dir, a.configure_preset, a.build_preset, a.scons, a.scons_arg))
         v = {"project_root": str(root), "configuration": a.configuration,
@@ -1076,7 +1248,7 @@ def main(argv=None):
                     print(f"\n========================================\n {data['project']['name']} - Build & Export\n========================================")
                     choose_interactive(a, data, host)
                 if a.operation in data.get("operations", {}):
-                    if a.compact:
+                    if a.compact or a.godot_version:
                         raise BuildError("Compact builds require the native export operation, not a custom override")
                     native = NativeBuild(root, data, a, host)
                     if a.platform not in data["platforms"] or not data["platforms"][a.platform]["enabled"]:
@@ -1090,7 +1262,7 @@ def main(argv=None):
                 NativeBuild(root, data, a, a.platform if a.compact and a.dry_run else host).execute()
                 print("Dry run: no commands executed." if a.dry_run else "Build operation completed successfully.", flush=True)
                 return 0
-            if a.compact:
+            if a.compact or a.godot_version:
                 raise BuildError("Compact builds require a version 2 configuration")
             if a.interactive:
                 raise BuildError("Interactive mode requires a version 2 configuration")

@@ -35,17 +35,20 @@ Use `--help` to view all arguments and `--dry-run` to preview the planned comman
 
 ## Compact desktop exports
 
-Projects using the Godot 4.6.2 2D profile can opt in with `platforms.<id>.compactExportPreset`. Use a distinct preset with `custom_template/release` pointing to the corresponding file under the extension's `Build/CompactTemplates/` directory. Check the [profile requirements](references/scons.md#compact-desktop-templates) before enabling it. A disabled platform with this preset is available for Compact only.
+Projects using the Godot 4.x 2D profile can opt in with `platforms.<id>.compactExportPreset`. Use a distinct preset with `custom_template/release` pointing to the corresponding file under the extension's `Build/CompactTemplates/` directory. Check the [profile requirements](references/scons.md#compact-desktop-templates) before enabling it. A disabled platform with this preset is available for Compact only.
 
 The Release export menu offers Standard (default), Compact and Compact template only. Release clean-export also offers Compact. The default job count for Compact is limited to 8. The following commands run on the target host.
 
 ```shell
 python "<skill-dir>/scripts/build.py" --non-interactive --compact --jobs 8
-python "<skill-dir>/scripts/build.py" --non-interactive --template-only
+python "<skill-dir>/scripts/build.py" --list-godot-versions
+python "<skill-dir>/scripts/build.py" --non-interactive --template-only --godot-version 4.7.2
 python "<skill-dir>/scripts/build.py" --non-interactive --operation clean-export --configuration Release --compact
 ```
 
-`--compact` defaults to a Release export and appends `-Compact` to the configured export directory. `--template-only` implies Compact and skips the editor, GDExtension and export. Use `--dry-run --platform macos` with either flag to preview another host. Debug, build-only, custom overrides and binding-only operations do not accept Compact.
+Compact defaults to the selected editor’s `--version`. Use `--godot-path` to select an installed editor. The menu also accepts manual input or a selection from the official stable 4.x tags. `--list-godot-versions` queries those tags using Git. `--godot-version` accepts a stable version such as `4.7`, `4.7.2` or `4.5.1-stable`. Full exports require a matching editor and must respect the deployed GDExtension minimum version. The runner does not install editors.
+
+`--compact` defaults to a Release export and appends `-Compact` to the export directory. `--template-only` skips the GDExtension and export. Supply `--godot-version` with it to skip editor discovery too. Dry runs never probe executables or access the network. To preview SCons arguments use an explicit version, for example `--template-only --dry-run --platform macos --godot-version 4.7.2`. Debug, build-only, custom overrides and binding-only operations do not accept Compact.
 
 ## Project Configuration
 
