@@ -14,6 +14,8 @@ import re
 import shutil
 import subprocess
 import sys
+import urllib.request
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Sequence, Tuple
@@ -208,6 +210,13 @@ OPERATION_LABELS = (
     "Clean and rebuild everything, then export",
 )
 LIBRARY_EXTENSIONS = {"windows": ".dll", "macos": ".dylib", "linux": ".so"}
+COMPACT_TAG = "4.6.2-stable"
+COMPACT_REVISION = "001aa128b1cd80dc4e47e823c360bccf45ed6bad"
+COMPACT_TEMPLATES = {
+    "windows": "godot.windows.template_release.x86_64.exe",
+    "macos": "godot_macos.zip",
+    "linux": "godot.linuxbsd.template_release.x86_64",
+}
 
 
 class Cancelled(Exception):
@@ -321,7 +330,7 @@ def ask_path(prompt, current=None, required=False):
 
 def choose_interactive(args, data, host):
     ordered = [p for p in PLATFORM_NAMES if p in data["platforms"]]
-    enabled = [p for p in ordered if data["platforms"][p]["enabled"]]
+    enabled = [p for p in ordered if data["platforms"][p]["enabled"] or data["platforms"][p].get("compactExportPreset")]
     if not enabled:
         raise BuildError("No target platforms enabled")
     default = ordered.index(host if host in enabled else enabled[0]) + 1
@@ -331,20 +340,40 @@ def choose_interactive(args, data, host):
         label = item["architecture"]
         if label == "universal":
             label = "Universal"
-        labels.append(f"{PLATFORM_NAMES[p]} ({label if item['enabled'] else 'not implemented'})")
+        if not item["enabled"]:
+            label = label + ", Compact only" if item.get("compactExportPreset") else "not implemented"
+        labels.append(f"{PLATFORM_NAMES[p]} ({label})")
     while True:
         args.platform = ordered[menu("Select target platform:", labels, default)]
-        if data["platforms"][args.platform]["enabled"]:
+        if args.platform in enabled:
             break
         print(f"{PLATFORM_NAMES[args.platform]} builds are not implemented. Select another platform.")
     operations = list(zip(STANDARD_OPERATIONS, OPERATION_LABELS))
+    item = data["platforms"][args.platform]
+    compact_only = not item["enabled"] or args.compact
+    if compact_only:
+        operations = [op for op in operations if op[0] in ("export", "clean-export")]
     if "godotCpp" not in data:
         operations = [entry for entry in operations if entry[0] != "rebuild-bindings"]
-    args.operation = operations[menu("Select operation:", [entry[1] for entry in operations])][0]
+    if not args.template_only:
+        args.operation = operations[menu("Select operation:", [entry[1] for entry in operations])][0]
     bindings_only = args.operation == "rebuild-bindings"
     rebuilding = bindings_only or args.operation == "clean-export"
-    if not bindings_only:
+    if compact_only:
+        args.configuration = "Release"
+    elif not bindings_only:
         args.configuration = ("Release", "Debug")[menu("Select build type:", ["Release", "Debug"])]
+    if (args.operation in ("export", "clean-export") and args.configuration == "Release"
+            and item.get("compactExportPreset") and not args.template_only):
+        variants = [] if compact_only else ["Standard"]
+        variants.append("Compact")
+        if args.operation == "export":
+            variants.append("Compact template only")
+        choice = variants[menu("Select export variant:", variants)]
+        args.compact = choice != "Standard"
+        args.template_only = choice == "Compact template only"
+    if args.compact and not args.explicit_jobs:
+        args.jobs = min(args.jobs, 8)
     if bindings_only:
         args.godot_cpp_rebuild_mode = ("clean", "incremental")[menu("Select godot-cpp rebuild mode:",
             ["Clean and rebuild Debug + Release", "Incremental rebuild (keep existing build cache)"])]
@@ -358,7 +387,7 @@ def choose_interactive(args, data, host):
                 args.jobs = int(answer)
                 break
             print("Enter a number from 1 to 1024.")
-        if not bindings_only and data["gdExtension"]["backend"] == "cmake":
+        if not bindings_only and not args.template_only and data["gdExtension"]["backend"] == "cmake":
             args.cmake_generator = input_line("CMake generator (Enter for automatic)") or None
         if rebuilding:
             args.debug_symbols_for_release = menu("Include debug symbols in the godot-cpp Release library?",
@@ -374,10 +403,11 @@ def choose_interactive(args, data, host):
                         args.macos_deployment_target = value
                         break
                     print("Enter a version such as 10.15 or 11.0.")
-    if not bindings_only and data["gdExtension"]["backend"] == "cmake" and (customize or args.platform != host):
+    cross = args.platform != host and not args.compact
+    if not bindings_only and not args.template_only and data["gdExtension"]["backend"] == "cmake" and (customize or cross):
         configured = data["platforms"][args.platform].get("cmakeToolchainFile")
         if not configured or customize:
-            args.cmake_toolchain_file = ask_path("CMake toolchain file", configured, required=args.platform != host)
+            args.cmake_toolchain_file = ask_path("CMake toolchain file", configured, required=cross)
     args.customize = customize
 
 
@@ -386,7 +416,21 @@ def validate_options(args, config, host):
         raise BuildError("Parallel jobs must be between 1 and 1024")
     if args.platform not in config["platforms"]:
         raise BuildError(f"Platform not configured: {PLATFORM_NAMES[args.platform]}")
-    if not config["platforms"][args.platform]["enabled"]:
+    item = config["platforms"][args.platform]
+    if args.compact:
+        if args.operation not in ("export", "clean-export") or args.configuration != "Release":
+            raise BuildError("Compact mode requires a Release export or clean-export")
+        if args.template_only and args.operation != "export":
+            raise BuildError("--template-only cannot be combined with clean-export")
+        if not item.get("compactExportPreset"):
+            raise BuildError(f"No compactExportPreset configured for {args.platform}")
+        if item["compactExportPreset"] == item.get("exportPreset"):
+            raise BuildError("Compact and standard export presets must be distinct")
+        if item["architecture"] != ("universal" if args.platform == "macos" else "x86_64"):
+            raise BuildError("Compact builds support Windows/Linux x86_64 and macOS universal")
+        if not args.dry_run and (args.platform != host or (host != "macos" and platform.machine().lower() not in ("amd64", "x86_64"))):
+            raise BuildError("Run compact builds on the target OS and architecture or use --dry-run")
+    elif not item["enabled"]:
         raise BuildError(f"{PLATFORM_NAMES[args.platform]} builds are not implemented (disabled in configuration).")
     bindings_only = args.operation == "rebuild-bindings"
     rebuilding = bindings_only or args.operation == "clean-export"
@@ -445,6 +489,32 @@ def windows_output_available(path):
     close(handle)
     return True
 
+
+
+def prepare_accesskit(build, target):
+    """Use the static SDK from the pinned Godot desktop workflows."""
+    sdk = build / "accesskit-c-0.21.2"
+    archive = build / (sdk.name + ".zip")
+    digest = bytes.fromhex("02a08691b78fc6f8f88f6546e997b9f90b4ecbedf5ca5c621dbab144a4b18964")
+    if not archive.exists():
+        url = "https://github.com/godotengine/godot-accesskit-c-static/releases/download/0.21.2/" + archive.name
+        print(f"Downloading {url}", flush=True)
+        with tempfile.TemporaryDirectory(dir=build) as temp:
+            download = Path(temp) / archive.name
+            urllib.request.urlretrieve(url, download)
+            if file_hash(download) != digest:
+                raise BuildError("AccessKit download checksum mismatch")
+            download.replace(archive)
+    elif file_hash(archive) != digest:
+        raise BuildError(f"AccessKit checksum mismatch: {archive}")
+    libraries = {
+        "windows": ["windows/x86_64/msvc/static/accesskit.lib"],
+        "linux": ["linux/x86_64/static/libaccesskit.a"],
+        "macos": ["macos/x86_64/static/libaccesskit.a", "macos/arm64/static/libaccesskit.a"],
+    }
+    with zipfile.ZipFile(archive) as bundle:
+        for path in ["include/accesskit.h", *("lib/" + lib for lib in libraries[target])]:
+            bundle.extract(f"{sdk.name}/{path}", build)
 
 
 class NativeBuild:
@@ -756,7 +826,7 @@ class NativeBuild:
         name = expand(item.get("exportFile", "{projectName}{exportExtension}"), v)
         if not name or Path(name).name != name or name in (".", "..") or "/" in name or "\\" in name:
             raise BuildError("exportFile must be a single filename")
-        folder = self.path(self.data["paths"]["export"], v, "export directory")
+        folder = self.path(self.data["paths"]["export"] + ("-Compact" if self.args.compact else ""), v, "export directory")
         inside_project(self.export_root, str(folder), "export directory")
         return inside_project(folder, name, "export file")
 
@@ -770,14 +840,89 @@ class NativeBuild:
             if menu("Export file unavailable:", ["Retry"]) != 0:
                 raise Cancelled()
 
+    def compact_template(self, target):
+        build = inside_project(self.root, str(self.source / "Build"), "compact build directory")
+        engine = build / "GodotTemplate462"
+        destination = build / "CompactTemplates" / COMPACT_TEMPLATES[target]
+        scons = self.tool("scons", self.env, self.variables(target, "Release"))
+        git = self.tool("git", self.env, {})
+
+        def check_source():
+            revision = self.probe((*git, "-C", str(engine), "rev-parse", "HEAD"), self.env).strip()
+            if revision != COMPACT_REVISION:
+                raise BuildError(f"Expected Godot {COMPACT_TAG} at {COMPACT_REVISION} in {engine}, found {revision}")
+            if self.probe((*git, "-C", str(engine), "status", "--porcelain"), self.env).strip():
+                raise BuildError(f"Expected unmodified Godot sources in {engine}")
+
+        if not self.dry:
+            build.mkdir(parents=True, exist_ok=True)
+        if not engine.exists():
+            self.run((*git, "clone", "--depth", "1", "--branch", COMPACT_TAG, "--single-branch",
+                      "https://github.com/godotengine/godot.git", str(engine)), build, self.env)
+        if not self.dry:
+            check_source()
+            prepare_accesskit(build, target)
+        modules = ("text_server_adv", "freetype", "svg", "jpg", "webp", "bmp", "mbedtls")
+        options = [
+            *scons, "platform=" + ("linuxbsd" if target == "linux" else target), "target=template_release",
+            "optimize=size_extra", "lto=full", "graphite=no", "production=no",
+            "accesskit_sdk_path=" + (build / "accesskit-c-0.21.2").as_posix(), "vulkan=no", "opengl3=yes",
+            "disable_3d=yes", "disable_physics_2d=yes", "disable_navigation_2d=yes",
+            "modules_enabled_by_default=no", *(f"module_{name}_enabled=yes" for name in modules),
+            f"-j{self.args.jobs}",
+        ]
+        if target == "macos":
+            self.run([*options, "metal=no", "arch=x86_64"], engine, self.env)
+            self.run([*options, "metal=no", "arch=arm64", "generate_bundle=yes"], engine, self.env)
+        else:
+            if target == "windows":
+                options.append("d3d12=no")
+            self.run([*options, "arch=x86_64"], engine, self.env)
+        if self.dry:
+            print(f"Expected compact template: {destination}")
+            return
+        check_source()
+        binary = engine / "bin" / destination.name
+        if target == "linux":
+            llvm = binary.with_name(binary.name + ".llvm")
+            if llvm.is_file() and binary.is_file():
+                raise BuildError(f"Both GCC and Clang templates exist in {binary.parent}. Keep only the active compiler's output.")
+            if llvm.is_file():
+                binary = llvm
+        if not binary.is_file() or not binary.stat().st_size:
+            raise BuildError(f"Missing template: {binary}")
+        if target == "macos":
+            member = "macos_template.app/Contents/MacOS/godot_macos_release.universal"
+            with zipfile.ZipFile(binary) as bundle, tempfile.TemporaryDirectory(dir=build) as tmp:
+                if member not in bundle.namelist():
+                    raise BuildError(f"Missing macOS template executable in {binary}")
+                executable = bundle.extract(member, tmp)
+                self.run(["lipo", executable, "-verify_arch", "x86_64", "arm64"], build, self.env)
+        destination.parent.mkdir(exist_ok=True)
+        if target == "windows":
+            # Godot silently skips the console launcher if it is missing beside the template.
+            wrapper = binary.with_suffix(".console.exe")
+            if not wrapper.is_file() or not wrapper.stat().st_size:
+                raise BuildError(f"Missing console wrapper: {wrapper}")
+            shutil.copy2(wrapper, destination.with_suffix(".console.exe"))
+        shutil.copy2(binary, destination)
+        print(f"Compact template: {destination} ({destination.stat().st_size / 2**20:.2f} MiB)", flush=True)
+
     def execute(self):
         a = self.args
         target, cfg, operation = a.platform, a.configuration, a.operation
         item = self.data["platforms"][target]
+        exporting = operation in ("export", "clean-export")
         print(f"\nBuild summary\n  Platform: {PLATFORM_NAMES[target]}\n  Architecture: {a.macos_architecture or item['architecture']}"
               f"\n  Build type: {'Debug + Release' if operation == 'rebuild-bindings' else cfg}"
-              f"\n  Operation: {operation}\n  Parallel jobs: {a.jobs}\n  CMake generator: {a.cmake_generator or item.get('cmakeGenerator', 'Automatic')}\n", flush=True)
-        exporting = operation in ("export", "clean-export")
+              f"\n  Operation: {'Compact template only' if a.template_only else operation}\n  Parallel jobs: {a.jobs}")
+        if a.template_only:
+            self.compact_template(target)
+            return
+        if exporting:
+            print(f"  Export variant: {'Compact' if a.compact else 'Standard'}")
+        if operation != "rebuild-bindings" and self.extension["backend"] == "cmake":
+            print(f"  CMake generator: {a.cmake_generator or item.get('cmakeGenerator', 'Automatic')}")
         clean = operation == "clean-export"
         deployment = a.macos_deployment_target or item.get("macosDeploymentTarget", "10.15")
         if not (self.project / "project.godot").is_file():
@@ -798,16 +943,26 @@ class NativeBuild:
                     raise BuildError(f"CMake toolchain file not found: {toolchain}")
                 self.tool("cmake", self.env, variables)
         if exporting:
-            preset = item.get("exportPreset")
+            preset = item.get("compactExportPreset" if a.compact else "exportPreset")
             preset_file = self.project / "export_presets.cfg"
             if not preset or not preset_file.is_file():
                 raise BuildError(f"Export preset not configured for {PLATFORM_NAMES[target]}")
-            if preset not in re.findall(r'^name\s*=\s*"([^"]+)"', preset_file.read_text(encoding="utf-8-sig"), re.MULTILINE):
+            presets = preset_file.read_text(encoding="utf-8-sig")
+            if preset not in re.findall(r'^name\s*=\s*"([^"]+)"', presets, re.MULTILINE):
                 raise BuildError(f"Godot export preset not found: {preset}")
+            if a.compact:
+                blocks = re.split(r'(?m)^\[preset\.\d+\]\s*$', presets)
+                block = next(b for b in blocks if re.search(r'(?m)^name\s*=\s*"' + re.escape(preset) + '"', b))
+                match = re.search(r'(?m)^custom_template/release\s*=\s*"([^"]+)"', block)
+                expected = self.source / "Build" / "CompactTemplates" / COMPACT_TEMPLATES[target]
+                if not match or (self.project / match[1].removeprefix("res://")).resolve() != expected:
+                    raise BuildError(f"Set custom_template/release for {preset} to {expected}")
             output = self.export_destination(target, cfg)
             godot = self.godot(self.variables(target, cfg))
             print(f"Godot: {godot[0]}\nExport destination: {output}")
             self.wait_output(output)
+            if a.compact:
+                self.compact_template(target)
         if operation == "rebuild-bindings" or (clean and "godotCpp" in self.data):
             if target != self.host or a.cmake_toolchain_file or item.get("cmakeToolchainFile"):
                 print("Cross-compiling godot-cpp requires compatible SCons compiler tools; CMake toolchain files do not configure SCons.")
@@ -819,7 +974,7 @@ class NativeBuild:
             return
         cross = target != self.host or bool(a.cmake_toolchain_file or item.get("cmakeToolchainFile") or self.env.get("CMAKE_TOOLCHAIN_FILE"))
         if exporting and (cross or cfg == "Release"):
-            if not self.data["platforms"].get(self.host, {}).get("enabled"):
+            if not self.data["platforms"].get(self.host, {}).get("enabled") and not (a.compact and target == self.host):
                 raise BuildError(f"Export requires a configured and enabled host Debug GDExtension ({PLATFORM_NAMES[self.host]})")
             self.build_extension(self.host, "Debug", clean, native_host=True)
         self.build_extension(target, cfg, clean)
@@ -851,7 +1006,9 @@ def make_parser():
     parser.add_argument("--operation", help="build, export, rebuild-bindings, clean-export, or configured operation")
     parser.add_argument("--configuration", choices=("Debug", "Release"))
     parser.add_argument("--platform", type=platform_id, help="Target platform: windows, macos, or linux (case-insensitive)")
-    parser.add_argument("--jobs", type=positive_int, default=os.cpu_count() or 1)
+    parser.add_argument("--compact", action="store_true", help="Build a compact Godot 4.6.2 2D template and export Release")
+    parser.add_argument("--template-only", action="store_true", help="Build only the compact template (implies --compact)")
+    parser.add_argument("--jobs", type=positive_int, help="Parallel jobs (CPU count, capped at 8 by default for Compact)")
     parser.add_argument("--cmake-generator")
     parser.add_argument("--cmake-toolchain-file")
     parser.add_argument("--godot-path")
@@ -880,12 +1037,20 @@ def main(argv=None):
         if not host:
             raise BuildError("Unsupported host platform")
         a.explicit_configuration = a.configuration is not None
-        a.configuration = a.configuration or "Debug"
+        a.compact = a.compact or a.template_only
+        a.explicit_jobs = a.jobs is not None
+        if not a.explicit_jobs:
+            a.jobs = os.cpu_count() or 1
+            if a.compact:
+                a.jobs = min(a.jobs, 8)
+        a.configuration = a.configuration or ("Release" if a.compact else "Debug")
         a.platform = a.platform or host
-        a.operation = a.operation or "build"
+        a.operation = a.operation or ("export" if a.compact else "build")
         if not a.operation.strip():
             raise BuildError("Operation must not be empty")
         config = inside_project(root, a.config or CONFIG_NAME, "configuration path")
+        if a.compact and not config.is_file():
+            raise BuildError("Compact builds require a version 2 configuration")
         fallback = any((a.source_dir, a.configure_preset, a.build_preset, a.scons, a.scons_arg))
         v = {"project_root": str(root), "configuration": a.configuration,
              "configuration_lower": a.configuration.lower(), "platform": PLATFORM_NAMES[a.platform],
@@ -911,6 +1076,8 @@ def main(argv=None):
                     print(f"\n========================================\n {data['project']['name']} - Build & Export\n========================================")
                     choose_interactive(a, data, host)
                 if a.operation in data.get("operations", {}):
+                    if a.compact:
+                        raise BuildError("Compact builds require the native export operation, not a custom override")
                     native = NativeBuild(root, data, a, host)
                     if a.platform not in data["platforms"] or not data["platforms"][a.platform]["enabled"]:
                         raise BuildError(f"Platform not enabled: {PLATFORM_NAMES[a.platform]}")
@@ -919,9 +1086,12 @@ def main(argv=None):
                 if a.operation not in STANDARD_OPERATIONS:
                     raise BuildError(f"Operation '{a.operation}' is not configured")
                 validate_options(a, data, host)
-                NativeBuild(root, data, a, host).execute()
+                # A compact dry run previews the commands on the target host.
+                NativeBuild(root, data, a, a.platform if a.compact and a.dry_run else host).execute()
                 print("Dry run: no commands executed." if a.dry_run else "Build operation completed successfully.", flush=True)
                 return 0
+            if a.compact:
+                raise BuildError("Compact builds require a version 2 configuration")
             if a.interactive:
                 raise BuildError("Interactive mode requires a version 2 configuration")
             if a.validate_config:
@@ -940,7 +1110,7 @@ def main(argv=None):
     except BuildError as exc:
         print(f"Error: {exc}", file=sys.stderr, flush=True)
         return exc.code
-    except (OSError, UnicodeError) as exc:
+    except (OSError, UnicodeError, zipfile.BadZipFile) as exc:
         print(f"Error: {exc}", file=sys.stderr, flush=True)
         return 1
     except KeyboardInterrupt:

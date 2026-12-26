@@ -21,7 +21,7 @@ description: "Develop, modify, review, build, and export Godot C++ GDExtension p
 python "<skill-dir>/scripts/build.py"
 ```
 
-The interactive menu provides options for the platform, operation, build type, parallel jobs, CMake generator, toolchain, and applicable godot-cpp/Godot settings. Operations include `export` (build and export), `build` (build only), `rebuild-bindings` (rebuild godot-cpp for Debug and Release), and `clean-export` (clean, rebuild, and export). Disabled platforms will not be built.
+The interactive menu provides options for the platform, operation, build type, export variant, parallel jobs, CMake generator, toolchain, and applicable godot-cpp/Godot settings. Operations include `export` (build and export), `build` (build only), `rebuild-bindings` (rebuild godot-cpp for Debug and Release), and `clean-export` (clean, rebuild, and export). Standard builds require an enabled platform. Compact exports require a separate opt-in.
 
 AI agents and CI must use non-interactive mode without relying on menus or waiting for input:
 
@@ -32,6 +32,20 @@ python "<skill-dir>/scripts/build.py" --non-interactive --project-root . --opera
 ```
 
 Use `--help` to view all arguments and `--dry-run` to preview the planned commands. A dry run does not execute builds or write files and may not determine the actual generator or tool versions. Non-interactive mode defaults to the build operation, Debug configuration, and host platform. Interactive mode defaults to the export operation and Release configuration.
+
+## Compact desktop exports
+
+Projects using the Godot 4.6.2 2D profile can opt in with `platforms.<id>.compactExportPreset`. Use a distinct preset with `custom_template/release` pointing to the corresponding file under the extension's `Build/CompactTemplates/` directory. Check the [profile requirements](references/scons.md#compact-desktop-templates) before enabling it. A disabled platform with this preset is available for Compact only.
+
+The Release export menu offers Standard (default), Compact and Compact template only. Release clean-export also offers Compact. The default job count for Compact is limited to 8. The following commands run on the target host.
+
+```shell
+python "<skill-dir>/scripts/build.py" --non-interactive --compact --jobs 8
+python "<skill-dir>/scripts/build.py" --non-interactive --template-only
+python "<skill-dir>/scripts/build.py" --non-interactive --operation clean-export --configuration Release --compact
+```
+
+`--compact` defaults to a Release export and appends `-Compact` to the configured export directory. `--template-only` implies Compact and skips the editor, GDExtension and export. Use `--dry-run --platform macos` with either flag to preview another host. Debug, build-only, custom overrides and binding-only operations do not accept Compact.
 
 ## Project Configuration
 

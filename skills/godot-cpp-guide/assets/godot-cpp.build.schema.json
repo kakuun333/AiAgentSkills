@@ -261,6 +261,10 @@
                 "exportPreset": {
                     "$ref": "#/$defs/path"
                 },
+                "compactExportPreset": {
+                    "$ref": "#/$defs/path",
+                    "description": "Optional Release preset using the 2D compact template. Enables compact exports independently of standard builds."
+                },
                 "exportFile": {
                     "$ref": "#/$defs/path",
                     "description": "Optional filename template; platform-specific default when omitted."

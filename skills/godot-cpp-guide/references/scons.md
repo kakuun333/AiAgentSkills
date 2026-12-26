@@ -35,6 +35,20 @@ python "<skill-dir>/scripts/build.py" --non-interactive --operation rebuild-bind
 
 Clean mode removes only SCons targets and matching library flavors for the selected platform, architecture, and Debug/Release configurations. Cross-platform compilation requires a separately configured compatible SCons toolchain.
 
+## Compact desktop templates
+
+The optional Compact profile targets native 2D GDExtensions using Godot 4.6.2, OpenGL, advanced text shaping and SVG/JPG/WebP/BMP decoding. It omits 3D, physics, navigation, GDScript, Vulkan, Metal and D3D12. Confirm the project can run with these modules. Git and SCons are required. The first build downloads the pinned upstream Godot sources and verifies the static AccessKit SDK checksum. The build checks the source revision and clean working tree before and after compilation.
+
+Set `compactExportPreset` in the corresponding platform object, for example `"compactExportPreset": "Windows Desktop Compact"`. In Godot, duplicate the platform's export preset and set its Release template under `res://<extension-directory>/Build/CompactTemplates/` as follows.
+
+| Host | Architecture | Release template |
+| --- | --- | --- |
+| Windows (MSVC) | x86_64 | `godot.windows.template_release.x86_64.exe` |
+| macOS (Xcode) | universal | `godot_macos.zip` |
+| Linux | x86_64 | `godot.linuxbsd.template_release.x86_64` |
+
+Set `debug/export_console_wrapper=2` on the preset to include the platform launcher. Windows stages the companion console executable. macOS verifies both architecture slices with `lipo`. Enable ETC2/ASTC import for universal macOS exports.
+
 ## Explicit Fallback Without a Configuration File
 
 ```shell
