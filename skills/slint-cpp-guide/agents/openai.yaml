@@ -1,4 +1,4 @@
 interface:
   display_name: "Slint C++ Guide"
-  short_description: "Apply Slint-first C++ coding conventions"
-  default_prompt: "Use $slint-cpp-guide to implement this Slint/C++ change consistently."
+  short_description: "Trace, implement and test Slint UI and C++ bindings"
+  default_prompt: "Use $slint-cpp-guide to trace this Slint UI change through its C++ bindings and verify the affected behavior."
