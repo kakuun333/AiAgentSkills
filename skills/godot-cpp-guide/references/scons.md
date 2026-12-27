@@ -51,6 +51,17 @@ Set `compactExportPreset` in the corresponding platform object, for example `"co
 
 Set `debug/export_console_wrapper=2` on the preset to include the platform launcher. Windows stages the companion console executable. macOS verifies both architecture slices with `lipo`. Enable ETC2/ASTC import for universal macOS exports.
 
+### Static linking
+
+Set `compactStaticLink` to `true` for a Windows or Linux x86_64 CMake project that supplies a static Godot module. Keep `compactExportPreset` configured. Set `compactStaticExportPreset` to select a separate preset when static linking is enabled. Otherwise the runner uses `compactExportPreset`. macOS and other projects default to dynamic loading.
+
+1. Build the host Debug library for the editor as usual. The runner configures Release in a separate CMake tree ending in `-Static`, with `-DGODOT_COMPACT_STATIC=ON`. Use `{libraryExtension}` in library names so the archive resolves to `.lib` or `.a`. Keep the archive out of the project's deployment directory.
+2. Have CMake provide `CompactModules/static_gdextension/` under the build tree. Include `config.py`, `SCsub`, `register_types.h` and the module implementation. Link the archive and its dependencies in SCsub. Use SCons file nodes for archives so changes trigger relinking. Register the extension entry point once before Godot initializes scene extensions. With Godot 4.6, use `GDExtensionManager::load_extension_from_function` and a `libgodot://` path.
+3. The runner passes `custom_modules` and `module_static_gdextension_enabled=yes` to SCons. Point the static preset at the matching template in `Build/CompactTemplates/Static/`. Embed the PCK and exclude the linked extension's `.gdextension` descriptor. Set `debug/export_console_wrapper=2` to keep a terminal launcher beside the executable (`.console.exe` on Windows or `.sh` on Linux). The runner verifies the executable and any requested launcher, then rejects unexpected files such as extension libraries.
+4. Run the executable in a clean folder with no shared extension library. Check startup and shutdown. System libraries may still be required.
+
+The ordinary `--template-only` operation builds a reusable engine template without the application. Run a full `--compact` export to update the statically linked executable.
+
 ## Explicit Fallback Without a Configuration File
 
 ```shell

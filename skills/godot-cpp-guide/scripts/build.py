@@ -296,6 +296,14 @@ def validate_schema(value, spec, document, location="$"):
 def load_native(path):
     data, schema = read_json(path), read_json(SCHEMA)
     validate_schema(data, schema, schema)
+    for target, item in data["platforms"].items():
+        if item.get("compactStaticLink"):
+            if target not in ("windows", "linux") or data["gdExtension"]["backend"] != "cmake":
+                raise BuildError("compactStaticLink requires Windows or Linux and a CMake GDExtension")
+            if not item.get("compactExportPreset"):
+                raise BuildError(f"{target}.compactStaticLink requires compactExportPreset")
+            if item.get("compactStaticExportPreset") and item["compactStaticExportPreset"] == item.get("exportPreset"):
+                raise BuildError(f"{target}: static and standard export presets must be distinct")
     return data
 
 
@@ -783,7 +791,7 @@ class NativeBuild:
                 raise BuildError(f"Published library verification failed: {output}")
 
 
-    def build_extension(self, target, cfg, clean=False, native_host=False):
+    def build_extension(self, target, cfg, clean=False, native_host=False, static=False):
         item = self.data["platforms"][target]
         v = self.variables(target, cfg)
         architecture = v["architecture"]
@@ -815,11 +823,14 @@ class NativeBuild:
             cmake = self.tool("cmake", env, v)
             generator = self.choose_generator(requested, env, cmake, cross)
         v = self.variables(target, cfg, generator)
+        if static:
+            v["libraryExtension"] = ".lib" if target == "windows" else ".a"
         name = expand(self.extension.get("libraryName", "{target}.{platformId}.{configuration_lower}.{architecture}{libraryExtension}"), v)
         if not name or Path(name).name != name or name in (".", "..") or "/" in name or "\\" in name:
             raise BuildError("libraryName must be a single filename")
         v["libraryName"] = name
-        v["cmakeDir"] = str(self.path(self.data["paths"]["cmake"], v, "CMake build directory"))
+        cmake_dir = self.data["paths"]["cmake"].rstrip("/\\") + "-Static" if static else self.data["paths"]["cmake"]
+        v["cmakeDir"] = str(self.path(cmake_dir, v, "CMake build directory"))
         v["artifacts"] = str(self.path(self.data["paths"]["artifacts"], v, "artifact directory"))
         artifact = inside_project(Path(v["artifacts"]), name, "artifact file")
         deployed = inside_project(self.deployment, name, "deployed file")
@@ -847,6 +858,8 @@ class NativeBuild:
                 configure += ["-DCMAKE_OSX_ARCHITECTURES=" + ("x86_64;arm64" if architecture == "universal" else architecture),
                               "-DCMAKE_OSX_DEPLOYMENT_TARGET=" + deployment_target]
             configure += [expand(a, v) for a in self.extension.get("cmakeArguments", []) + item.get("cmakeArguments", [])]
+            if static:
+                configure.append("-DGODOT_COMPACT_STATIC=ON")
             if reset:
                 configure += ["--fresh"]
             print(f"Configuring C++ GDExtension ({PLATFORM_NAMES[target]}/{cfg})...")
@@ -862,6 +875,14 @@ class NativeBuild:
             if clean:
                 self.run([*argv, "--clean"], self.source, env)
             self.run(argv, self.source, env)
+        if static:
+            self.publish(library, (artifact,))
+            modules = build_dir / "CompactModules"
+            if not self.dry:
+                for filename in ("config.py", "SCsub", "register_types.h"):
+                    if not (modules / "static_gdextension" / filename).is_file():
+                        raise BuildError(f"Missing static_gdextension/{filename} in {modules}")
+            return modules
         self.publish(library, (artifact, deployed))
 
     def godot(self, v):
@@ -940,7 +961,7 @@ class NativeBuild:
             if menu("Export file unavailable:", ["Retry"]) != 0:
                 raise Cancelled()
 
-    def compact_template(self, target):
+    def compact_template(self, target, static_modules=None):
         build = inside_project(self.root, str(self.source / "Build"), "compact build directory")
         version = self.args.godot_version
         if self.dry and not version:
@@ -951,7 +972,7 @@ class NativeBuild:
         # Reuse the original 4.6.2 cache. Other releases have independent source and object trees.
         engine = build / ("GodotTemplate462" if version == "4.6.2" else f"GodotTemplate-{version}")
         print(f"Godot source: {tag}", flush=True)
-        destination = build / "CompactTemplates" / COMPACT_TEMPLATES[target]
+        destination = self.compact_template_path(target, static_modules is not None)
         scons = self.tool("scons", self.env, self.variables(target, "Release"))
         git = self.tool("git", self.env, {})
 
@@ -1007,6 +1028,8 @@ class NativeBuild:
             "modules_enabled_by_default=no", *(f"module_{name}_enabled=yes" for name in modules),
             f"-j{self.args.jobs}",
         ]
+        if static_modules:
+            options += ["custom_modules=" + static_modules.as_posix(), "module_static_gdextension_enabled=yes"]
         for option in ("disable_physics_2d", "disable_navigation_2d"):
             if supports(option, (4, 5)):
                 options.append(option + "=yes")
@@ -1043,6 +1066,10 @@ class NativeBuild:
             print(f"Expected compact template: {destination}")
             return
         check_source()
+        if static_modules:
+            enabled = engine / "modules/modules_enabled.gen.h"
+            if not enabled.is_file() or "#define MODULE_STATIC_GDEXTENSION_ENABLED" not in enabled.read_text(encoding="utf-8").splitlines():
+                raise BuildError("Godot did not enable the static_gdextension module")
         binary = engine / "bin" / destination.name
         if target == "linux":
             llvm = binary.with_name(binary.name + ".llvm")
@@ -1059,7 +1086,7 @@ class NativeBuild:
                     raise BuildError(f"Missing macOS template executable in {binary}")
                 executable = bundle.extract(member, tmp)
                 self.run(["lipo", executable, "-verify_arch", "x86_64", "arm64"], build, self.env)
-        destination.parent.mkdir(exist_ok=True)
+        destination.parent.mkdir(parents=True, exist_ok=True)
         if target == "windows":
             # Godot silently skips the console launcher if it is missing beside the template.
             wrapper = binary.with_suffix(".console.exe")
@@ -1069,11 +1096,31 @@ class NativeBuild:
         shutil.copy2(binary, destination)
         print(f"Compact template: {destination} ({destination.stat().st_size / 2**20:.2f} MiB)", flush=True)
 
+    def compact_template_path(self, target, static):
+        folder = self.source / "Build" / "CompactTemplates"
+        return (folder / "Static" if static else folder) / COMPACT_TEMPLATES[target]
+
+    def export_static(self, command, output, launcher):
+        # Detect extra files even when an earlier export left a DLL in the output folder.
+        with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
+            folder = Path(tmp)
+            self.run((*command, str(folder / output.name)), self.project, self.env)
+            expected = {folder / dest.name: dest for dest in (launcher, output) if dest}
+            for src in expected:
+                if not src.is_file() or not src.stat().st_size:
+                    raise BuildError(f"Missing or empty static export: {src.name}")
+            extras = [p.name for p in folder.iterdir() if p not in expected]
+            if extras:
+                raise BuildError(f"Unexpected files in static export: {extras}. Check the export preset.")
+            for src, dest in expected.items():
+                src.replace(dest)
+
     def execute(self):
         a = self.args
         target, cfg, operation = a.platform, a.configuration, a.operation
         item = self.data["platforms"][target]
         exporting = operation in ("export", "clean-export")
+        static = a.compact and item.get("compactStaticLink", False)
         print(f"\nBuild summary\n  Platform: {PLATFORM_NAMES[target]}\n  Architecture: {a.macos_architecture or item['architecture']}"
               f"\n  Build type: {'Debug + Release' if operation == 'rebuild-bindings' else cfg}"
               f"\n  Operation: {'Compact template only' if a.template_only else operation}\n  Parallel jobs: {a.jobs}")
@@ -1107,6 +1154,8 @@ class NativeBuild:
                 self.tool("cmake", self.env, variables)
         if exporting:
             preset = item.get("compactExportPreset" if a.compact else "exportPreset")
+            if static:
+                preset = item.get("compactStaticExportPreset", preset)
             preset_file = self.project / "export_presets.cfg"
             if not preset or not preset_file.is_file():
                 raise BuildError(f"Export preset not configured for {PLATFORM_NAMES[target]}")
@@ -1117,14 +1166,18 @@ class NativeBuild:
                 blocks = re.split(r'(?m)^\[preset\.\d+\]\s*$', presets)
                 block = next(b for b in blocks if re.search(r'(?m)^name\s*=\s*"' + re.escape(preset) + '"', b))
                 match = re.search(r'(?m)^custom_template/release\s*=\s*"([^"]+)"', block)
-                expected = self.source / "Build" / "CompactTemplates" / COMPACT_TEMPLATES[target]
+                expected = self.compact_template_path(target, static)
                 if not match or (self.project / match[1].removeprefix("res://")).resolve() != expected:
                     raise BuildError(f"Set custom_template/release for {preset} to {expected}")
             output = self.export_destination(target, cfg)
+            launcher = None
+            if static and re.search(r'(?m)^debug/export_console_wrapper\s*=\s*2\s*$', block):
+                launcher = output.with_suffix(".console.exe" if target == "windows" else ".sh")
+                print(f"Console launcher: {launcher}")
             godot = self.godot(self.variables(target, cfg))
             print(f"Godot: {godot[0]}\nExport destination: {output}")
             self.wait_output(output)
-            if a.compact:
+            if a.compact and not static:
                 self.compact_template(target)
         if operation == "rebuild-bindings" or (clean and "godotCpp" in self.data):
             if target != self.host or a.cmake_toolchain_file or item.get("cmakeToolchainFile"):
@@ -1140,7 +1193,9 @@ class NativeBuild:
             if not self.data["platforms"].get(self.host, {}).get("enabled") and not (a.compact and target == self.host):
                 raise BuildError(f"Export requires a configured and enabled host Debug GDExtension ({PLATFORM_NAMES[self.host]})")
             self.build_extension(self.host, "Debug", clean, native_host=True)
-        self.build_extension(target, cfg, clean)
+        modules = self.build_extension(target, cfg, clean, static=static)
+        if static:
+            self.compact_template(target, modules)
         if exporting:
             if not self.dry:
                 output.parent.mkdir(parents=True, exist_ok=True)
@@ -1148,10 +1203,14 @@ class NativeBuild:
                 if not ignore_file.exists():
                     ignore_file.touch()
             self.wait_output(output)
-            previous = output.stat().st_mtime_ns if not self.dry and output.is_file() else None
             print(f"Exporting {preset} ({cfg})...")
-            self.run((*godot, "--headless", "--path", str(self.project),
-                      "--export-" + cfg.lower(), preset, str(output)), self.project, self.env)
+            command = (*godot, "--headless", "--path", str(self.project), "--export-" + cfg.lower(), preset)
+            if static and not self.dry:
+                self.export_static(command, output, launcher)
+                print(f"Static export completed: {output}")
+                return
+            previous = output.stat().st_mtime_ns if not self.dry and output.is_file() else None
+            self.run((*command, str(output)), self.project, self.env)
             if not self.dry and (not output.is_file() or output.stat().st_size == 0):
                 raise BuildError(f"Godot did not produce the expected file: {output}")
             if not self.dry and previous is not None and output.stat().st_mtime_ns == previous:

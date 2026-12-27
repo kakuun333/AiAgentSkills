@@ -265,6 +265,15 @@
                     "$ref": "#/$defs/path",
                     "description": "Optional Release preset using the 2D compact template. Enables compact exports independently of standard builds."
                 },
+                "compactStaticLink": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Link a CMake GDExtension into the Windows or Linux Compact template via a project-provided static_gdextension module."
+                },
+                "compactStaticExportPreset": {
+                    "$ref": "#/$defs/path",
+                    "description": "Optional separate Compact preset for statically linked exports. Defaults to compactExportPreset."
+                },
                 "exportFile": {
                     "$ref": "#/$defs/path",
                     "description": "Optional filename template; platform-specific default when omitted."

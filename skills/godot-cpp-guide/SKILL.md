@@ -50,6 +50,8 @@ Compact defaults to the selected editor’s `--version`. Use `--godot-path` to s
 
 `--compact` defaults to a Release export and appends `-Compact` to the export directory. `--template-only` skips the GDExtension and export. Supply `--godot-version` with it to skip editor discovery too. Dry runs never probe executables or access the network. To preview SCons arguments use an explicit version, for example `--template-only --dry-run --platform macos --godot-version 4.7.2`. Debug, build-only, custom overrides and binding-only operations do not accept Compact.
 
+For a standalone Windows or Linux executable, a CMake project can opt into `platforms.<id>.compactStaticLink` (default `false`). This requires a project-provided Godot module, a static archive target and a matching export preset. The preset can also include a console launcher. See [static linking](references/scons.md#static-linking). The editor and Standard exports still use shared libraries. Template-only builds remain independent of the application.
+
 ## Project Configuration
 
 Use camelCase for configuration fields (for example, `gdExtension` and `macosDeploymentTarget`) and lowercase platform identifiers: `windows`, `macos`, and `linux`. Windows, macOS, and Linux are used for display names and output directories only. For new configurations, prefer `{platformId}` for lowercase identifiers and `{platformName}` for official display names. The legacy placeholders `{platform_lower}` and `{platform}` remain supported. The CLI argument `--platform` still accepts case-insensitive variants.

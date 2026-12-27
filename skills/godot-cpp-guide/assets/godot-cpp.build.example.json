@@ -17,8 +17,8 @@
         "export": "{exportRoot}/{platformName}/{architecture}/{configuration}"
     },
     "platforms": {
-        "windows": {"enabled": true, "architecture": "x86_64", "exportPreset": "Windows Desktop"},
-        "macos": {"enabled": true, "architecture": "universal", "exportPreset": "macOS"},
-        "linux": {"enabled": true, "architecture": "x86_64", "exportPreset": "Linux"}
+        "windows": {"enabled": true, "architecture": "x86_64", "exportPreset": "Windows Desktop", "compactStaticLink": false},
+        "macos": {"enabled": true, "architecture": "universal", "exportPreset": "macOS", "compactStaticLink": false},
+        "linux": {"enabled": true, "architecture": "x86_64", "exportPreset": "Linux", "compactStaticLink": false}
     }
 }
